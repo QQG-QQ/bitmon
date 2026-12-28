@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import LiveMountHost from "./LiveMountHost.vue";
+import { liveStageBadge, liveStageWidgets } from "../utils/liveBrainRuntime";
 import { ActiveState, AXIS_META, formatDataKB, getDominantAxis, MonsterNode, POLARITY_TITLES, STAGE_NAMES } from "../types";
 
 const props = defineProps<{
@@ -74,6 +76,11 @@ const canEvolve = computed(
     <div v-if="active.battleDebuff" class="debuff-strip" :title="active.battleDebuff.description">
       <strong>{{ active.battleDebuff.label }}</strong>
       <span>还需喂 {{ active.battleDebuff.remainingFixes }} 个新文件修复</span>
+    </div>
+
+    <div v-if="liveStageBadge" class="live-badge-strip">{{ liveStageBadge }}</div>
+    <div v-for="(w, idx) in liveStageWidgets" :key="idx" class="live-stage-widget">
+      <LiveMountHost :renderer="w" :host-key="`sw_${idx}`" />
     </div>
 
     <div class="energy-bar-block">
@@ -320,6 +327,9 @@ const canEvolve = computed(
   padding: 4px 7px;
   font-size: 10px;
 }
+
+.live-badge-strip { background: #10263a; border: 1px solid #38bdf8; color: #bae6fd; border-radius: 4px; padding: 3px 7px; font-size: 10px; text-align: center; }
+.live-stage-widget { background: #0d1524; border: 1px solid #26354d; border-radius: 5px; padding: 5px; }
 
 .energy-bar-block {
   display: flex;

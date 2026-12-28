@@ -1,7 +1,9 @@
+import fs from "node:fs";
 import path from "node:path";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, screen, shell } from "electron";
 import { fetchAvailableModels, testTextConnection } from "./core/ai";
 import { BitMonEngine } from "./core/engine";
+import { callSafeBrainAiText, evolveLiveBrainWithAi, LiveBrainManager, repairLiveBrainWithAi } from "./core/liveBrain";
 import {
   analyzeDocOrCode,
   computeProficiencies,
@@ -26,6 +28,7 @@ const MODE_LAYOUT: Record<WindowMode, { w: number; h: number; ax: number; ay: nu
 let mainWin: BrowserWindow | null = null;
 let currentMode: WindowMode = "pet";
 let engine: BitMonEngine;
+let liveBrain: LiveBrainManager;
 
 function decodeBufferToRgba(buf: Buffer): { width: number; height: number; rgba: Uint8Array } {
   const img = nativeImage.createFromBuffer(buf);
@@ -96,7 +99,7 @@ function setWindowMode(nextMode: WindowMode): void {
 }
 
 function createWindow(): void {
-  const iconPath = path.join(__dirname, "..", "assets", "icon.png");
+  const iconPath = path.join(__dirname, "..", "assets", process.platform === "win32" ? "icon.ico" : "icon.png");
   const init = MODE_LAYOUT.pet;
   const wa = screen.getPrimaryDisplay().workArea;
 
@@ -237,6 +240,70 @@ app.whenReady().then(() => {
     engine.stepP2pHostBattle(sessionId, hostAction, guestAction)
   );
   ipcMain.handle("bitmon:p2p-settle", (_ev, req: any) => engine.settleP2pBattle(req));
+  ipcMain.handle("bitmon:brain-get", () => liveBrain.getBundle());
+  ipcMain.handle("bitmon:brain-mark-booting", (_ev, gen: number) => liveBrain.markBooting(gen));
+  ipcMain.handle("bitmon:brain-mark-healthy", (_ev, gen: number) => liveBrain.markHealthy(gen));
+  ipcMain.handle("bitmon:brain-set-auto", (_ev, enabled: boolean) => liveBrain.setAutoEvolve(enabled));
+  ipcMain.handle("bitmon:brain-rollback", (_ev, targetGen: number) => liveBrain.rollbackTo(targetGen));
+  ipcMain.handle("bitmon:brain-save-manual", (_ev, title: string, changelog: string, files: Record<string, string>) =>
+    liveBrain.commitGeneration(title, changelog, "手动编辑活体代码", files)
+  );
+  ipcMain.handle("bitmon:brain-evolve", async (_ev, userDirective?: string) => {
+    const snap = engine.snapshot();
+    const cur = liveBrain.getBundle();
+    const out = await evolveLiveBrainWithAi(
+      snap.aiConfig,
+      snap,
+      cur.files,
+      cur.manifest.currentGen,
+      userDirective
+    );
+    const trigger = userDirective?.trim()
+      ? `灵感引导: ${userDirective.trim().slice(0, 40)}`
+      : `S${snap.currentNode.stage} ${snap.currentNode.speciesName} 数据自主进化`;
+    return liveBrain.commitGeneration(out.title, out.changelog, trigger, out.files);
+  });
+  ipcMain.handle("bitmon:brain-repair", async (_ev, brokenFiles: Record<string, string>, errMsg: string) => {
+    const snap = engine.snapshot();
+    const out = await repairLiveBrainWithAi(snap.aiConfig, brokenFiles, errMsg);
+    return liveBrain.commitGeneration(out.title, out.changelog, "运行时崩溃 AI 自愈修复", out.files);
+  });
+  ipcMain.handle("bitmon:brain-storage-get", (_ev, key: string) => {
+    const all = liveBrain.getStorageAll();
+    return all[key];
+  });
+  ipcMain.handle("bitmon:brain-storage-set", (_ev, key: string, val: unknown) => {
+    liveBrain.setStorageKey(key, val);
+  });
+  ipcMain.handle("bitmon:brain-ai-text", async (_ev, prompt: string) => {
+    const snap = engine.snapshot();
+    return callSafeBrainAiText(snap.aiConfig, String(prompt || ""));
+  });
+  ipcMain.handle("bitmon:brain-pick-ro-file", async () => {
+    const res = await dialog.showOpenDialog({ properties: ["openFile"] });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const fp = res.filePaths[0];
+    const name = path.basename(fp);
+    const lower = name.toLowerCase();
+    if (lower === ".env" || lower.startsWith(".env.") || lower.endsWith(".pem") || lower.endsWith(".key") || lower.includes("secret") || lower.includes("credential")) {
+      throw new Error("隐私护盾拦截：该敏感文件不允许读入活体模块");
+    }
+    const stat = fs.statSync(fp);
+    const fd = fs.openSync(fp, "r");
+    try {
+      const cap = Math.min(stat.size, 65_536);
+      const buf = Buffer.alloc(cap);
+      fs.readSync(fd, buf, 0, cap, 0);
+      return {
+        name,
+        ext: path.extname(name).replace(/^\./, "").toLowerCase() || "bin",
+        sizeBytes: stat.size,
+        text: buf.toString("utf8"),
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
 
   ipcMain.handle("win:set-mode", (_ev, mode: WindowMode) => setWindowMode(mode));
   ipcMain.handle("win:get-pos", () => {

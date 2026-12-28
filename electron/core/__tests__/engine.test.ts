@@ -469,3 +469,64 @@ test("condensed data purity, weighted genetics, 200% over-condensation, data org
   // Base shield 10 + DEF*0.45(18) = 28, * 1.18 = 33, plus opening shield 31 -> total shield > 50!
   assert.ok(firstLeft.leftShield >= 50);
 });
+
+test("LiveBrainManager supports generation snapshots, safety validation, crash auto-rollback, and storage", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { LiveBrainManager, validateLiveBrainFiles } = await import("../liveBrain");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitmon-brain-test-"));
+  try {
+    const mgr = new LiveBrainManager(tmpDir);
+    const b0 = mgr.getBundle();
+    assert.equal(b0.manifest.currentGen, 0);
+    assert.ok(b0.files["brain.mjs"].includes("export function mount"));
+
+    // Security validator rejects dangerous patterns and bad paths
+    assert.throws(() => validateLiveBrainFiles({ "../escape.mjs": "export function mount(){}" }), /不允许/);
+    assert.throws(() => validateLiveBrainFiles({ "brain.mjs": "export function mount(){ require('child_process'); }" }), /安全拦截/);
+    assert.throws(() => validateLiveBrainFiles({ "brain.mjs": "const x = 1;" }), /mount/);
+
+    // Commit Gen-1 and simulate hard boot crash (never called markHealthy)
+    const b1 = mgr.commitGeneration(
+      "数据实验台",
+      "新增自定义实验页",
+      "测试触发",
+      {
+        "brain.mjs": "export function mount(ctx) { ctx.setStageBadge('G1'); return () => {}; }",
+        "theme.css": ":root { --accent-cyan: #22d3ee; }",
+      }
+    );
+    assert.equal(b1.manifest.currentGen, 1);
+    assert.equal(b1.manifest.bootingGen, 1);
+
+    // Restarting manager while bootingGen=1 MUST auto-rollback to Gen-0!
+    const mgrReboot = new LiveBrainManager(tmpDir);
+    const recovered = mgrReboot.getBundle();
+    assert.equal(recovered.manifest.currentGen, 0);
+    assert.equal(recovered.autoRolledBackFrom, 1);
+
+    // Commit Gen-2 and mark healthy, then verify rollback & storage persistence
+    const b2 = mgrReboot.commitGeneration(
+      "健康进化版",
+      "完整健康世代",
+      "测试触发2",
+      {
+        "brain.mjs": "export function mount(ctx) { return () => {}; }",
+        "theme.css": "",
+      }
+    );
+    mgrReboot.markHealthy(b2.manifest.currentGen);
+    mgrReboot.setStorageKey("score", { best: 42 });
+
+    const mgrReboot2 = new LiveBrainManager(tmpDir);
+    assert.equal(mgrReboot2.getBundle().manifest.currentGen, 2);
+    assert.deepEqual(mgrReboot2.getStorageAll().score, { best: 42 });
+
+    const back0 = mgrReboot2.rollbackTo(0);
+    assert.equal(back0.manifest.currentGen, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -41,6 +41,20 @@ contextBridge.exposeInMainWorld("bitmonApi", {
   stepP2pHostBattle: (sessionId: string, hostAction: unknown, guestAction: unknown) =>
     ipcRenderer.invoke("bitmon:p2p-host-step", sessionId, hostAction, guestAction),
   settleP2pBattle: (req: unknown) => ipcRenderer.invoke("bitmon:p2p-settle", req),
+  getLiveBrain: () => ipcRenderer.invoke("bitmon:brain-get"),
+  markLiveBrainBooting: (gen: number) => ipcRenderer.invoke("bitmon:brain-mark-booting", gen),
+  markLiveBrainHealthy: (gen: number) => ipcRenderer.invoke("bitmon:brain-mark-healthy", gen),
+  setLiveBrainAutoEvolve: (enabled: boolean) => ipcRenderer.invoke("bitmon:brain-set-auto", enabled),
+  rollbackLiveBrain: (targetGen: number) => ipcRenderer.invoke("bitmon:brain-rollback", targetGen),
+  saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) =>
+    ipcRenderer.invoke("bitmon:brain-save-manual", title, changelog, files),
+  evolveLiveBrain: (userDirective?: string) => ipcRenderer.invoke("bitmon:brain-evolve", userDirective),
+  repairLiveBrain: (brokenFiles: Record<string, string>, errMsg: string) =>
+    ipcRenderer.invoke("bitmon:brain-repair", brokenFiles, errMsg),
+  liveBrainStorageGet: (key: string) => ipcRenderer.invoke("bitmon:brain-storage-get", key),
+  liveBrainStorageSet: (key: string, val: unknown) => ipcRenderer.invoke("bitmon:brain-storage-set", key, val),
+  liveBrainAiText: (prompt: string) => ipcRenderer.invoke("bitmon:brain-ai-text", prompt),
+  liveBrainPickReadOnlyFile: () => ipcRenderer.invoke("bitmon:brain-pick-ro-file"),
   getPathForFile: (file: File) => {
     try {
       const p = webUtils.getPathForFile(file);

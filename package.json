@@ -1,6 +1,6 @@
 {
   "name": "bitmon",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "BitMon - Desktop file-feeding pixel evolution monster toy",
   "main": "dist-electron/main.cjs",
@@ -12,7 +12,7 @@
     "build:test": "esbuild electron/core/__tests__/engine.test.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-test/engine.test.cjs",
     "test": "npm run build:test && node --test dist-test/engine.test.cjs",
     "package:win": "npm run build && node scripts/package-win.mjs",
-    "package:exe": "npm run build && ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ npx electron-builder --win --x64 --config electron-builder.json"
+    "package:exe": "npm run build && ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ npx electron-builder --win --x64 --config electron-builder.json -c.win.signAndEditExecutable=false"
   },
   "dependencies": {
     "vue": "^3.5.13"

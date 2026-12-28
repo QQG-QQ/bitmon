@@ -319,6 +319,31 @@ export interface P2pSettlementResponse {
   snapshot: GameSnapshot;
 }
 
+export interface LiveBrainGeneration {
+  gen: number;
+  id: string;
+  title: string;
+  changelog: string;
+  triggerSummary: string;
+  files: string[];
+  healthy: boolean;
+  createdAt: string;
+}
+
+export interface LiveBrainManifest {
+  currentGen: number;
+  lastHealthyGen: number;
+  bootingGen: number | null;
+  autoEvolveOnMonsterEvolve: boolean;
+  generations: LiveBrainGeneration[];
+}
+
+export interface LiveBrainBundle {
+  manifest: LiveBrainManifest;
+  files: Record<string, string>;
+  autoRolledBackFrom?: number | null;
+}
+
 export interface BitMonBridge {
   getSnapshot: () => Promise<GameSnapshot>;
   feedFilePath: (filePath: string) => Promise<FeedResponse>;
@@ -353,6 +378,18 @@ export interface BitMonBridge {
   startP2pHostBattle: (guest: P2pFighterPayload) => Promise<InteractiveBattleState>;
   stepP2pHostBattle: (sessionId: string, hostAction: P2pActionPayload, guestAction: P2pActionPayload) => Promise<InteractiveBattleState>;
   settleP2pBattle: (req: P2pSettlementRequest) => Promise<P2pSettlementResponse>;
+  getLiveBrain: () => Promise<LiveBrainBundle>;
+  markLiveBrainBooting: (gen: number) => Promise<void>;
+  markLiveBrainHealthy: (gen: number) => Promise<LiveBrainManifest>;
+  setLiveBrainAutoEvolve: (enabled: boolean) => Promise<LiveBrainManifest>;
+  rollbackLiveBrain: (targetGen: number) => Promise<LiveBrainBundle>;
+  saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) => Promise<LiveBrainBundle>;
+  evolveLiveBrain: (userDirective?: string) => Promise<LiveBrainBundle>;
+  repairLiveBrain: (brokenFiles: Record<string, string>, errMsg: string) => Promise<LiveBrainBundle>;
+  liveBrainStorageGet: (key: string) => Promise<any>;
+  liveBrainStorageSet: (key: string, val: unknown) => Promise<void>;
+  liveBrainAiText: (prompt: string) => Promise<string>;
+  liveBrainPickReadOnlyFile: () => Promise<{ name: string; ext: string; sizeBytes: number; text: string } | null>;
   getPathForFile: (file: File) => string;
   setWindowMode: (mode: "pet" | "ring" | "panel") => Promise<void>;
   getWindowPos: () => Promise<{ x: number; y: number }>;

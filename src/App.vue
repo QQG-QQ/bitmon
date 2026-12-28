@@ -6,14 +6,28 @@ import EvolutionGraph from "./components/EvolutionGraph.vue";
 import ArenaPanel from "./components/ArenaPanel.vue";
 import AiSettings from "./components/AiSettings.vue";
 import AssistantPanel from "./components/AssistantPanel.vue";
-import { AiConfig, AXIS_META, formatDataKB, GameSnapshot, getDominantAxis, P2pSettlementResponse, POLARITY_TITLES, STAGE_NAMES } from "./types";
+import LiveBrainPanel from "./components/LiveBrainPanel.vue";
+import LiveMountHost from "./components/LiveMountHost.vue";
+import {
+  emitLiveBrainEvent,
+  liveCustomTabs,
+  livePetOverlays,
+  liveRingActions,
+  liveRuntimeError,
+  mountLiveBrainWithSelfHeal,
+  unmountLiveBrain,
+} from "./utils/liveBrainRuntime";
+import { AiConfig, AXIS_META, formatDataKB, GameSnapshot, getDominantAxis, LiveBrainBundle, P2pSettlementResponse, POLARITY_TITLES, STAGE_NAMES } from "./types";
 
 type WindowMode = "pet" | "ring" | "panel";
 
 const snapshot = ref<GameSnapshot | null>(null);
 const mode = ref<WindowMode>("pet");
 const pinned = ref(true);
-const activeTab = ref<"gene" | "graph" | "arena" | "assist" | "ai">("gene");
+const activeTab = ref<string>("gene");
+const brainBundle = ref<LiveBrainBundle | null>(null);
+const brainBusy = ref(false);
+const brainStatus = ref("");
 
 const speech = ref("把电脑里的文件或文件夹直接拖到我身上喂我吧！");
 const bubbleVisible = ref(false);
@@ -84,6 +98,122 @@ async function refresh() {
   }
 }
 
+const liveHostBindings = {
+  getSnapshot: () => snapshot.value,
+  speak: (msg: string, ms = 3600) => showBubble(msg, ms),
+  toast: (msg: string) => showToast(msg),
+};
+
+const activeLiveTab = computed(() =>
+  liveCustomTabs.value.find((t) => t.id === activeTab.value) || null
+);
+
+async function bootLiveBrain(bundleInput?: LiveBrainBundle, allowRepair = false) {
+  try {
+    const b = bundleInput || (await window.bitmonApi.getLiveBrain());
+    if (b.autoRolledBackFrom !== null && b.autoRolledBackFrom !== undefined) {
+      showToast(`⚠️ 活体世代 Gen-${b.autoRolledBackFrom} 上次启动异常，已自动无损回滚至安全版本！`);
+    }
+    const res = await mountLiveBrainWithSelfHeal(b, liveHostBindings, {
+      allowAiRepair: allowRepair && Boolean(snapshot.value?.aiConfig.enabled),
+      onRepairStatus: (msg) => {
+        brainStatus.value = msg;
+      },
+    });
+    brainBundle.value = res.bundle;
+    if (res.repaired) {
+      brainStatus.value = `✅ AI 自愈成功！已热重载为 Gen-${res.bundle.manifest.currentGen}`;
+      showToast(brainStatus.value);
+    } else if (res.rolledBack) {
+      brainStatus.value = `⚠️ 活体代码存在错误，已自动回滚至 Gen-${res.bundle.manifest.currentGen}`;
+      showToast(brainStatus.value);
+    } else {
+      brainStatus.value = "";
+    }
+  } catch (err: any) {
+    brainStatus.value = `活体内核加载失败: ${err?.message || err}`;
+  }
+}
+
+async function handleEvolveLiveBrain(directive: string) {
+  if (brainBusy.value) return;
+  brainBusy.value = true;
+  brainStatus.value = "🧬 AI 正在读取当前活体源码与喂食数据，自主设计并编写新一代功能…";
+  try {
+    const nextBundle = await window.bitmonApi.evolveLiveBrain(directive || undefined);
+    await bootLiveBrain(nextBundle, true);
+    const curGen = brainBundle.value?.manifest.generations.find(
+      (g) => g.gen === brainBundle.value?.manifest.currentGen
+    );
+    if (curGen) {
+      showBubble(`🧬 软件本体自主进化至 Gen-${curGen.gen}【${curGen.title}】！`, 5500);
+      if (liveCustomTabs.value.length > 0) {
+        activeTab.value = liveCustomTabs.value[liveCustomTabs.value.length - 1].id;
+      }
+    }
+  } catch (err: any) {
+    brainStatus.value = `❌ 自主进化失败：${err?.message || err}`;
+    showToast(brainStatus.value);
+  } finally {
+    brainBusy.value = false;
+  }
+}
+
+async function handleRepairLiveBrain() {
+  if (brainBusy.value || !brainBundle.value) return;
+  brainBusy.value = true;
+  brainStatus.value = "🔧 AI 正在分析报错并自愈修复活体代码…";
+  try {
+    const fixed = await window.bitmonApi.repairLiveBrain(
+      brainBundle.value.files,
+      liveRuntimeError.value || "请优化并修复当前活体模块异常"
+    );
+    await bootLiveBrain(fixed, true);
+  } catch (err: any) {
+    brainStatus.value = `❌ AI 自愈失败：${err?.message || err}`;
+  } finally {
+    brainBusy.value = false;
+  }
+}
+
+async function handleRollbackLiveBrain(targetGen: number) {
+  if (brainBusy.value) return;
+  brainBusy.value = true;
+  try {
+    const rolled = await window.bitmonApi.rollbackLiveBrain(targetGen);
+    await bootLiveBrain(rolled, false);
+    if (activeTab.value.startsWith("live:") && !liveCustomTabs.value.some((t) => t.id === activeTab.value)) {
+      activeTab.value = "brain";
+    }
+    showToast(`⏪ 软件已无损回溯至 Gen-${targetGen}`);
+  } catch (err: any) {
+    showToast(err?.message || String(err));
+  } finally {
+    brainBusy.value = false;
+  }
+}
+
+async function handleToggleBrainAuto(enabled: boolean) {
+  const m = await window.bitmonApi.setLiveBrainAutoEvolve(enabled);
+  if (brainBundle.value) {
+    brainBundle.value = { ...brainBundle.value, manifest: m };
+  }
+}
+
+async function handleSaveBrainManual(files: Record<string, string>) {
+  if (brainBusy.value) return;
+  brainBusy.value = true;
+  try {
+    const next = await window.bitmonApi.saveLiveBrainManual("手动热改写版本", "用户手动编辑并热重载活体源码", files);
+    await bootLiveBrain(next, false);
+    showToast("🔥 活体代码已热重载生效！");
+  } catch (err: any) {
+    showToast(`保存失败：${err?.message || err}`);
+  } finally {
+    brainBusy.value = false;
+  }
+}
+
 async function handleToggleAutoForage(enabled: boolean) {
   snapshot.value = await window.bitmonApi.setAutoForage(enabled);
 }
@@ -99,6 +229,7 @@ async function handleEquipSkills(nodeId: string, skillIds: string[]) {
 function handleP2pSettled(res: P2pSettlementResponse) {
   snapshot.value = res.snapshot;
   showToast(res.summary);
+  emitLiveBrainEvent("battle", res);
 }
 
 function triggerEatFeedback(reaction: string, gain: number, repeated: boolean) {
@@ -133,6 +264,7 @@ async function handleDropFiles(files: File[]) {
       }
       snapshot.value = res.snapshot;
       triggerEatFeedback(res.digest.reactionLine, res.energyGain, res.repeated);
+      emitLiveBrainEvent("feed", res);
       if (res.learnedSkill) {
         showToast(`✨ 数据领悟新技能：【${res.learnedSkill.name}】！`);
       }
@@ -165,6 +297,10 @@ async function handleEvolve() {
       showBubble(evMsg[out] || `进化完成！演化为【${res.newNode.speciesName}】！`, 5500);
     }
     if (res.notice) showToast(res.notice);
+    emitLiveBrainEvent("evolve", res);
+    if (brainBundle.value?.manifest.autoEvolveOnMonsterEvolve && snapshot.value?.aiConfig.enabled) {
+      void handleEvolveLiveBrain("");
+    }
   } catch (err: any) {
     showToast(err?.message || String(err));
   } finally {
@@ -280,8 +416,9 @@ function onWinDrop(ev: DragEvent) {
   }
 }
 
-onMounted(() => {
-  refresh();
+onMounted(async () => {
+  await refresh();
+  await bootLiveBrain();
   window.addEventListener("mousemove", onGlobalMouseMove);
   window.addEventListener("mouseup", onGlobalMouseUp);
   window.addEventListener("dragenter", onWinDragEnter);
@@ -292,6 +429,7 @@ onMounted(() => {
     try {
       const res = await window.bitmonApi.tickLife();
       snapshot.value = res.snapshot;
+      emitLiveBrainEvent("tick", res.snapshot);
       if (res.autoFeed) {
         triggerEatFeedback(res.autoFeed.digest.reactionLine, res.autoFeed.energyGain, false);
       }
@@ -309,6 +447,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("dragleave", onWinDragLeave);
   window.removeEventListener("drop", onWinDrop);
   if (lifeTimer !== null) clearInterval(lifeTimer);
+  unmountLiveBrain();
 });
 </script>
 
@@ -347,6 +486,13 @@ onBeforeUnmount(() => {
       <div v-if="energyPopup" class="popup-data">{{ energyPopup }}</div>
       <div v-if="canEvolve && mode === 'pet'" class="ready-dot" title="能量已满，点击进化">★</div>
 
+      <LiveMountHost
+        v-for="(ov, idx) in livePetOverlays"
+        :key="`ov_${idx}`"
+        :renderer="ov"
+        :host-key="`ov_${idx}`"
+        overlay
+      />
       <img
         class="pixel-img pet-sprite"
         :class="{ munch: eatingPulse, morph: evolving }"
@@ -368,6 +514,16 @@ onBeforeUnmount(() => {
         <button class="orbit-btn pos-right" @click.stop="setMode('panel')">
           📊 控制台
         </button>
+        <div v-if="liveRingActions.length > 0" class="orbit-live-row">
+          <button
+            v-for="act in liveRingActions"
+            :key="act.id"
+            class="mini-pill live"
+            @click.stop="act.onClick()"
+          >
+            {{ act.label }}
+          </button>
+        </div>
         <div class="orbit-bottom">
           <button class="mini-pill" :class="{ active: pinned }" @click.stop="togglePin">
             {{ pinned ? "📌 已置顶" : "📌 置顶" }}
@@ -411,11 +567,21 @@ onBeforeUnmount(() => {
       <section class="console-pane">
         <nav class="tabs">
           <button :class="{ on: activeTab === 'gene' }" @click="activeTab = 'gene'">基因与技能</button>
-          <button :class="{ on: activeTab === 'graph' }" @click="activeTab = 'graph'">网状图谱 ({{ snapshot.nodes.length }})</button>
+          <button :class="{ on: activeTab === 'graph' }" @click="activeTab = 'graph'">图谱({{ snapshot.nodes.length }})</button>
           <button :class="{ on: activeTab === 'arena' }" @click="activeTab = 'arena'">演武场</button>
-          <button :class="{ on: activeTab === 'assist' }" @click="activeTab = 'assist'">🛠 助手能力</button>
+          <button :class="{ on: activeTab === 'assist' }" @click="activeTab = 'assist'">🛠 助手</button>
+          <button :class="{ on: activeTab === 'brain' }" @click="activeTab = 'brain'">🧬 活体(G{{ brainBundle?.manifest.currentGen ?? 0 }})</button>
           <button :class="{ on: activeTab === 'ai' }" @click="activeTab = 'ai'">
-            AI 混合 {{ snapshot.aiConfig.enabled ? "●" : "○" }}
+            AI {{ snapshot.aiConfig.enabled ? "●" : "○" }}
+          </button>
+          <button
+            v-for="lt in liveCustomTabs"
+            :key="lt.id"
+            class="live-tab-btn"
+            :class="{ on: activeTab === lt.id }"
+            @click="activeTab = lt.id"
+          >
+            ✨ {{ lt.label }}
           </button>
         </nav>
 
@@ -449,6 +615,23 @@ onBeforeUnmount(() => {
             @p2p-settled="handleP2pSettled"
           />
           <AssistantPanel v-else-if="activeTab === 'assist'" />
+          <LiveBrainPanel
+            v-else-if="activeTab === 'brain'"
+            :bundle="brainBundle"
+            :ai-enabled="snapshot.aiConfig.enabled"
+            :busy="brainBusy"
+            :status-msg="brainStatus"
+            @evolve-brain="handleEvolveLiveBrain"
+            @repair-brain="handleRepairLiveBrain"
+            @rollback-brain="handleRollbackLiveBrain"
+            @toggle-auto="handleToggleBrainAuto"
+            @save-manual="handleSaveBrainManual"
+          />
+          <LiveMountHost
+            v-else-if="activeLiveTab"
+            :renderer="activeLiveTab.render"
+            :host-key="`${activeLiveTab.id}_${brainBundle?.manifest.currentGen ?? 0}`"
+          />
           <AiSettings
             v-else
             :config="snapshot.aiConfig"
@@ -846,9 +1029,29 @@ onBeforeUnmount(() => {
 }
 
 .tabs {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   gap: 5px;
+}
+.tabs button {
+  flex: 1 1 auto;
+  min-width: 72px;
+}
+.tabs button.live-tab-btn {
+  border-color: #a855f7;
+  color: #e9d5ff;
+}
+.orbit-live-row {
+  position: absolute;
+  bottom: -74px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 5px;
+}
+.mini-pill.live {
+  border-color: #a855f7;
+  color: #e9d5ff;
 }
 
 .tabs button {
