@@ -1,0 +1,412 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { digestRawBytes } from "../digest";
+import { BitMonEngine } from "../engine";
+import { decodeSimplePngRgba, generateProceduralSprite, pixelizeRgbaBitmap, SPRITE_SIZE } from "../pixel";
+
+function testDecoder(buf: Buffer) {
+  const decoded = decodeSimplePngRgba(buf.toString("base64"));
+  if (!decoded) throw new Error("decode failed");
+  return decoded;
+}
+
+test("privacy shield blocks sensitive files and secret content", () => {
+  const d1 = digestRawBytes(".env", Buffer.from("API_KEY=secret123"), 17);
+  assert.equal(d1.privacyShielded, true);
+  assert.equal(d1.ext, "sealed");
+
+  const d2 = digestRawBytes("notes.txt", Buffer.from("-----BEGIN PRIVATE KEY-----\nabc"), 32);
+  assert.equal(d2.privacyShielded, true);
+});
+
+test("different file types yield distinct ecology vectors", () => {
+  const rs = Buffer.from("fn main() { let mut x = 1; for i in 0..10 { x += i; } }");
+  const dRs = digestRawBytes("kernel.rs", rs, rs.length);
+  assert.ok(dRs.ecology.sys > 0.5);
+
+  const log = Buffer.from("ERROR panic fatal exception segfault traceback failed error panic");
+  const dLog = digestRawBytes("crash.log", log, log.length);
+  assert.ok(dLog.ecology.glt > 0.45);
+});
+
+test("procedural sprite and pixelizer output exact 64x64 PNG", () => {
+  const d = digestRawBytes("engine.rs", Buffer.from("fn render() { let a = 1; }"), 128);
+  const { spriteB64, palette } = generateProceduralSprite(3, d.ecology, d.metrics);
+  assert.ok(palette.length >= 4);
+  const dec = decodeSimplePngRgba(spriteB64);
+  assert.ok(dec);
+  assert.equal(dec.width, SPRITE_SIZE);
+  assert.equal(dec.height, SPRITE_SIZE);
+
+  const repix = pixelizeRgbaBitmap(dec.rgba, dec.width, dec.height, 3);
+  const dec2 = decodeSimplePngRgba(repix.spriteB64);
+  assert.ok(dec2);
+  assert.equal(dec2.width, SPRITE_SIZE);
+  assert.equal(dec2.height, SPRITE_SIZE);
+});
+
+test("full feed -> evolve -> unique stage names -> devolve -> mega polarity mode change", async () => {
+  const engine = new BitMonEngine(null, testDecoder);
+  const snap0 = engine.snapshot();
+  assert.equal(snap0.currentNode.stage, 0);
+
+  const feedUntilReady = (prefix: string, ext: string, contentPrefix: string) => {
+    let idx = 0;
+    while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && idx < 200) {
+      idx++;
+      const payload = Buffer.from(`${contentPrefix}_${prefix}_${idx}_${"x".repeat(idx * 3)}`);
+      engine.feedRawBytes(`${prefix}_${idx}.${ext}`, payload, 200_000 + idx * 97);
+    }
+  };
+
+  feedUntilReady("s0", "rs", "unsafe fn dma_init");
+  const ev1 = await engine.triggerEvolution();
+  assert.equal(ev1.newNode.stage, 1);
+
+  feedUntilReady("s1", "rs", "struct KernelReg");
+  const ev2 = await engine.triggerEvolution();
+  assert.equal(ev2.newNode.stage, 2);
+  assert.notEqual(ev1.newNode.speciesName, ev2.newNode.speciesName);
+
+  const dev = engine.devolveToNode(ev1.newNode.id);
+  assert.equal(dev.currentNode.id, ev1.newNode.id);
+  assert.ok(dev.currentNode.legacyTraits.length >= 1);
+
+  const backToS2 = engine.devolveToNode(ev2.newNode.id);
+  assert.equal(backToS2.currentNode.id, ev2.newNode.id);
+
+  feedUntilReady("s2", "rs", "fn irq_handler");
+  const ev3 = await engine.triggerEvolution();
+  feedUntilReady("s3", "rs", "fn mmu_map");
+  const ev4 = await engine.triggerEvolution();
+  feedUntilReady("s4", "rs", "fn boot_hypervisor");
+  const ev5 = await engine.triggerEvolution();
+  assert.equal(ev5.newNode.stage, 5);
+
+  const names = new Set([ev1, ev2, ev3, ev4, ev5].map((e) => e.newNode.speciesName));
+  assert.equal(names.size, 5);
+
+  const hpBefore = ev5.newNode.stats.hp;
+  let modeChanged = false;
+  for (let i = 0; i < 40; i++) {
+    const res = engine.feedRawBytes(`mega_sys_${i}.c`, Buffer.from(`int reg_${i} = ${i}; gpio_write(${i});`), 500_000 + i * 13);
+    if (res.snapshot.currentNode.polarityMode === "SYS") {
+      modeChanged = true;
+      break;
+    }
+  }
+  const megaFinal = engine.snapshot().currentNode;
+  assert.ok(megaFinal.stats.hp > hpBefore);
+  assert.equal(modeChanged, true);
+
+  const battle = engine.runArenaBattle(ev5.newNode.id, "boss:5");
+  assert.ok(battle.turns.length > 0);
+});
+
+test("repeated file feeding yields zero energy and leaves state unchanged", () => {
+  const engine = new BitMonEngine(null, testDecoder);
+  const sample = Buffer.from("fn unique_payload() { let z = 99; }");
+  const r1 = engine.feedRawBytes("same.rs", sample, sample.length);
+  assert.equal(r1.repeated, false);
+  assert.ok(r1.energyGain > 0);
+  const energyAfterFirst = r1.snapshot.active.energy;
+
+  const r2 = engine.feedRawBytes("same.rs", sample, sample.length);
+  assert.equal(r2.repeated, true);
+  assert.equal(r2.energyGain, 0);
+  assert.equal(r2.snapshot.active.energy, energyAfterFirst);
+});
+
+test("pixelizer removes solid white background and outer square frame cleanly", () => {
+  const w = 128, h = 128;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const off = (y * w + x) * 4;
+      const isOuterFrame = x === 0 || y === 0 || x === w - 1 || y === h - 1;
+      const isBody = (x - 64) ** 2 + (y - 64) ** 2 <= 28 ** 2;
+      if (isBody) {
+        rgba[off] = 60; rgba[off + 1] = 180; rgba[off + 2] = 240; rgba[off + 3] = 255;
+      } else if (isOuterFrame) {
+        rgba[off] = 20; rgba[off + 1] = 20; rgba[off + 2] = 20; rgba[off + 3] = 255;
+      } else {
+        const grad = 245 + Math.floor((y / h) * 10);
+        rgba[off] = grad; rgba[off + 1] = grad; rgba[off + 2] = 255; rgba[off + 3] = 255;
+      }
+    }
+  }
+  const out = pixelizeRgbaBitmap(rgba, w, h, 3);
+  const dec = decodeSimplePngRgba(out.spriteB64);
+  assert.ok(dec);
+  assert.equal(dec.rgba[3], 0);
+  assert.equal(dec.rgba[(63 * 64 + 63) * 4 + 3], 0);
+});
+
+test("pixelizer strips detached corner frame brackets while keeping full monster body", () => {
+  const w = 128, h = 128;
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const off = (y * w + x) * 4;
+      const inCornerBracket =
+        (x >= 10 && x <= 34 && y >= 10 && y <= 14) ||
+        (x >= 10 && x <= 14 && y >= 10 && y <= 34) ||
+        (x >= 94 && x <= 118 && y >= 10 && y <= 14) ||
+        (x >= 114 && x <= 118 && y >= 94 && y <= 118);
+      const isBody = (x - 64) ** 2 + (y - 64) ** 2 <= 24 ** 2;
+      if (isBody) {
+        rgba[off] = 40; rgba[off + 1] = 200; rgba[off + 2] = 220; rgba[off + 3] = 255;
+      } else if (inCornerBracket) {
+        rgba[off] = 16; rgba[off + 1] = 18; rgba[off + 2] = 28; rgba[off + 3] = 255;
+      } else {
+        rgba[off] = 255; rgba[off + 1] = 255; rgba[off + 2] = 255; rgba[off + 3] = 255;
+      }
+    }
+  }
+  const out = pixelizeRgbaBitmap(rgba, w, h, 3);
+  const dec = decodeSimplePngRgba(out.spriteB64);
+  assert.ok(dec);
+  // Corner pixels inside sprite canvas must all be transparent (brackets stripped!)
+  assert.equal(dec.rgba[(8 * 64 + 8) * 4 + 3], 0);
+  assert.equal(dec.rgba[(8 * 64 + 55) * 4 + 3], 0);
+  assert.equal(dec.rgba[(55 * 64 + 55) * 4 + 3], 0);
+  // Center monster body preserved
+  assert.equal(dec.rgba[(32 * 64 + 32) * 4 + 3], 255);
+});
+
+test("rare bloodline never downgrades back to normal on subsequent evolution", async () => {
+  const engine = new BitMonEngine(null, testDecoder) as any;
+  const feedReady = (tag: string) => {
+    let i = 0;
+    while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && i < 120) {
+      i++;
+      engine.feedRawBytes(`${tag}_${i}.rs`, Buffer.from(`fn ${tag}_${i}() { let x = ${i}; }`), 300_000 + i * 7);
+    }
+  };
+  feedReady("r0");
+  const ev1 = await engine.triggerEvolution();
+  // Seed parent with shiny rare bloodline and zero care mistakes
+  const curNode = engine.db.nodes.find((n: any) => n.id === ev1.newNode.id);
+  curNode.evolutionOutcome = "shiny";
+  curNode.rareBadges = ["shiny"];
+
+  let preservedOrAscended = 0;
+  for (let trial = 0; trial < 5; trial++) {
+    if (trial > 0) engine.devolveToNode(ev1.newNode.id);
+    engine.db.active.repeatedAttemptsInStage = 0;
+    engine.db.active.careMistakesInStage = 0;
+    feedReady(`rt_${trial}`);
+    const ev2 = await engine.triggerEvolution();
+    if (ev2.newNode.evolutionOutcome !== "failed") {
+      assert.notEqual(ev2.newNode.evolutionOutcome, "normal");
+      assert.ok((ev2.newNode.rareBadges || []).includes("shiny"));
+      preservedOrAscended++;
+    }
+  }
+  assert.ok(preservedOrAscended >= 3);
+});
+
+test("negative status effects (stun, silence, shatter, blind, leech) apply in battle simulation", async () => {
+  const { simulateBattle } = await import("../skills");
+  const left = {
+    id: "l1", name: "控场先锋", stage: 3, axis: "GLT" as const, entropy: 6.5, spriteB64: "",
+    stats: { hp: 160, atk: 24, def: 14, spd: 30 },
+    skills: [
+      {
+        id: "s_ctrl", name: "死锁碎盾波", description: "", axis: "GLT" as const,
+        trigger: "ON_ATTACK" as const, cooldown: 2,
+        effects: [{ kind: "STUN_FREEZE" as const, value: 10 }, { kind: "SHATTER_DEF" as const, value: 10 }],
+        modifiers: [], budgetCost: 22,
+      },
+      {
+        id: "s_leech", name: "封技寄生", description: "", axis: "SCR" as const,
+        trigger: "ON_BATTLE_START" as const, cooldown: 3,
+        effects: [{ kind: "SILENCE_MUTE" as const, value: 10 }, { kind: "LEECH_DRAIN" as const, value: 10 }],
+        modifiers: [], budgetCost: 20,
+      },
+    ],
+  };
+  const right = {
+    id: "r1", name: "测试木桩", stage: 3, axis: "SYS" as const, entropy: 4.0, spriteB64: "",
+    stats: { hp: 160, atk: 22, def: 16, spd: 18 },
+    skills: [
+      {
+        id: "r_sk", name: "护盾", description: "", axis: "SYS" as const,
+        trigger: "ON_ATTACK" as const, cooldown: 2,
+        effects: [{ kind: "SHIELD" as const, value: 20 }], modifiers: [], budgetCost: 14,
+      },
+    ],
+  };
+  const res = simulateBattle(left, right);
+  const joined = res.turns.map((t) => t.summary).join("\n");
+  assert.ok(joined.includes("死锁冻结"));
+  assert.ok(joined.includes("静音封技"));
+  assert.ok(joined.includes("寄生吸取"));
+});
+
+test("egg starts with 0 skills, learns 1 per evolution, supports 4-slot loadout and manual battle", async () => {
+  const engine = new BitMonEngine(null, testDecoder) as any;
+  const s0 = engine.snapshot();
+  assert.equal(s0.currentNode.stage, 0);
+  assert.equal(s0.currentNode.skills.length, 0);
+  assert.equal((s0.currentNode.skillPool || []).length, 0);
+
+  const feedReady = (tag: string) => {
+    let i = 0;
+    while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && i < 120) {
+      i++;
+      engine.feedRawBytes(`${tag}_${i}.ts`, Buffer.from(`export const v_${tag}_${i} = ${i};`), 400_000 + i * 11);
+    }
+  };
+
+  feedReady("sk0");
+  const ev1 = await engine.triggerEvolution();
+  assert.equal(ev1.newNode.stage, 1);
+  assert.equal(ev1.newNode.skills.length, 1);
+  assert.equal((ev1.newNode.skillPool || []).length, 1);
+
+  feedReady("sk1");
+  const ev2 = await engine.triggerEvolution();
+  assert.equal(ev2.newNode.stage, 2);
+  assert.ok(ev2.newNode.skills.length >= 2 && ev2.newNode.skills.length <= 4);
+  assert.ok((ev2.newNode.skillPool || []).length >= 2);
+
+  // Add extra skills to pool to verify 4-slot cap and custom ordering
+  const targetNode = engine.db.nodes.find((n: any) => n.id === ev2.newNode.id);
+  const baseSk = targetNode.skillPool[0];
+  for (let k = 0; k < 4; k++) {
+    targetNode.skillPool.push({
+      ...baseSk,
+      id: `extra_sk_${k}`,
+      name: `测试组装技${k}`,
+    });
+  }
+  const allIds = targetNode.skillPool.map((s: any) => s.id);
+  const snapCap = engine.equipNodeSkills(ev2.newNode.id, allIds);
+  const capNode = snapCap.nodes.find((n: any) => n.id === ev2.newNode.id);
+  assert.equal(capNode.skills.length, 4);
+
+  const customIds = [allIds[allIds.length - 1], allIds[0]];
+  const snapCustom = engine.equipNodeSkills(ev2.newNode.id, customIds);
+  const customNode = snapCustom.nodes.find((n: any) => n.id === ev2.newNode.id);
+  assert.deepEqual(customNode.skills.map((s: any) => s.id), customIds);
+
+  // Manual battle session stepping
+  const mb0 = engine.startManualBattle(ev2.newNode.id, "boss:1");
+  assert.ok(mb0.sessionId);
+  assert.equal(mb0.left.skills.length, 2);
+  const mb1 = engine.stepManualBattle(mb0.sessionId, { type: "skill", skillIndex: 0 });
+  assert.ok(mb1.logs.length >= 1);
+  let cur = mb1;
+  if (!cur.finished) {
+    cur = engine.stepManualBattle(cur.sessionId, { type: "basic" });
+  }
+  let guard = 0;
+  while (!cur.finished && guard < 30) {
+    cur = engine.stepManualBattle(cur.sessionId, { type: "auto" });
+    guard++;
+  }
+  assert.equal(cur.finished, true);
+  assert.ok(cur.winnerName);
+});
+
+test("P2P battle enforces non-zero energy, settles <=50% loot, never devolves, and applies/cures defeat debuff", async () => {
+  const hostEng = new BitMonEngine(null, testDecoder) as any;
+  const guestEng = new BitMonEngine(null, testDecoder) as any;
+
+  // Stage 0 egg rejected
+  assert.throws(() => hostEng.getP2pFighterPayload(), /尚未孵化/);
+
+  const feedReady = (eng: any, tag: string) => {
+    let i = 0;
+    while (eng.snapshot().active.energy < eng.snapshot().active.energyRequired && i < 120) {
+      i++;
+      eng.feedRawBytes(`${tag}_${i}.c`, Buffer.from(`int ${tag}_${i} = ${i};`), 450_000 + i * 13);
+    }
+  };
+
+  feedReady(hostEng, "ph");
+  await hostEng.triggerEvolution();
+  feedReady(guestEng, "pg");
+  await guestEng.triggerEvolution();
+
+  // Right after evolution energy is 0 -> MUST reject both create and join
+  assert.equal(hostEng.snapshot().active.energy, 0);
+  assert.throws(() => hostEng.getP2pFighterPayload(), /数据为 0/);
+
+  // Give both sides energy
+  hostEng.feedRawBytes("host_charge.rs", Buffer.from("fn host_charge() {}"), 2_000_000);
+  guestEng.feedRawBytes("guest_charge.py", Buffer.from("def guest_charge(): return 1"), 2_000_000);
+
+  const hostPayload = hostEng.getP2pFighterPayload();
+  const guestPayload = guestEng.getP2pFighterPayload();
+  assert.ok(hostPayload.energy > 0);
+  assert.ok(guestPayload.energy > 0);
+
+  // Reject guest with forged 0 energy
+  assert.throws(() => hostEng.startP2pHostBattle({ ...guestPayload, energy: 0 }), /0 数据/);
+
+  // Run authoritative 2-player P2P session
+  let st = hostEng.startP2pHostBattle(guestPayload);
+  assert.ok(st.sessionId.startsWith("p2p_"));
+  st = hostEng.stepP2pHostBattle(st.sessionId, { type: "skill", skillIndex: 0 }, { type: "basic" });
+  assert.ok(st.logs.length >= 1);
+  let guard = 0;
+  while (!st.finished && guard < 30) {
+    st = hostEng.stepP2pHostBattle(st.sessionId, { type: "auto" }, { type: "auto" });
+    guard++;
+  }
+  assert.equal(st.finished, true);
+  assert.ok(st.winnerSide === "left" || st.winnerSide === "right");
+
+  // Test settlement caps: winner gets <= 50% opponent energy, loser loses <= 50%, never < 0, never devolves, gets debuff
+  hostEng.db.active.energy = 100;
+  guestEng.db.active.energy = 120;
+  const stageBeforeLoss = guestEng.snapshot().currentNode.stage;
+
+  // Even if caller passes huge transferAmount=999, backend strictly caps at 50%
+  const winRes = hostEng.settleP2pBattle({
+    won: true,
+    opponentName: guestPayload.name,
+    opponentAxis: guestPayload.axis,
+    opponentEnergy: 120,
+    winnerHpRatio: 1.0,
+    transferAmount: 999,
+  });
+  assert.equal(winRes.deltaEnergy, 60);
+  assert.equal(winRes.snapshot.active.energy, 160);
+  assert.equal(winRes.snapshot.active.p2pWins, 1);
+
+  const loseRes = guestEng.settleP2pBattle({
+    won: false,
+    opponentName: hostPayload.name,
+    opponentAxis: hostPayload.axis,
+    opponentEnergy: 100,
+    winnerHpRatio: 1.0,
+    transferAmount: 999,
+  });
+  assert.equal(loseRes.deltaEnergy, -60);
+  assert.equal(loseRes.snapshot.active.energy, 60);
+  assert.equal(loseRes.snapshot.currentNode.stage, stageBeforeLoss);
+  assert.ok(loseRes.appliedDebuff);
+  assert.equal(loseRes.snapshot.active.battleDebuff?.remainingFixes, 2);
+
+  // Feeding 2 fresh files cures defeat debuff
+  guestEng.feedRawBytes("cure1.md", Buffer.from("# cure 1"), 120_000);
+  assert.equal(guestEng.snapshot().active.battleDebuff?.remainingFixes, 1);
+  const cure2 = guestEng.feedRawBytes("cure2.md", Buffer.from("# cure 2"), 120_000);
+  assert.equal(cure2.snapshot.active.battleDebuff, null);
+  assert.ok(cure2.digest.reactionLine.includes("修复痊愈"));
+
+  // Floor at 0 test
+  guestEng.db.active.energy = 1;
+  const floorLoss = guestEng.settleP2pBattle({
+    won: false,
+    opponentName: hostPayload.name,
+    opponentAxis: hostPayload.axis,
+    opponentEnergy: 100,
+    winnerHpRatio: 1.0,
+  });
+  assert.ok(floorLoss.snapshot.active.energy >= 0);
+  assert.equal(floorLoss.snapshot.currentNode.stage, stageBeforeLoss);
+});

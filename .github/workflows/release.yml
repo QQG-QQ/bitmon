@@ -1,0 +1,49 @@
+name: Release BitMon
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build and package portable exe
+        run: |
+          npm run build
+          npx electron-builder --win --x64 --config electron-builder.json
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "release-exe/BitMon.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  BitMon.exe" | Out-File -FilePath "release-exe/SHA256SUMS.txt" -Encoding ascii -NoNewline
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-exe/BitMon.exe
+            release-exe/SHA256SUMS.txt
+          generate_release_notes: true

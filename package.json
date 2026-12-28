@@ -1,0 +1,31 @@
+{
+  "name": "bitmon",
+  "version": "0.1.0",
+  "private": true,
+  "description": "BitMon - Desktop file-feeding pixel evolution monster toy",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev:web": "vite",
+    "build:web": "vue-tsc --noEmit && vite build",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/main.cjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-electron/preload.cjs",
+    "build": "npm run build:web && npm run build:electron",
+    "build:test": "esbuild electron/core/__tests__/engine.test.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist-test/engine.test.cjs",
+    "test": "npm run build:test && node --test dist-test/engine.test.cjs",
+    "package:win": "npm run build && node scripts/package-win.mjs",
+    "package:exe": "npm run build && ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/ npx electron-builder --win --x64 --config electron-builder.json"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@electron/packager": "^18.3.6",
+    "@types/node": "^22.10.2",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "electron": "^33.3.1",
+    "electron-builder": "^25.1.8",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6",
+    "vue-tsc": "^2.2.0"
+  }
+}

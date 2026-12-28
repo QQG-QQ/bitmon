@@ -1,0 +1,262 @@
+import path from "node:path";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, screen, shell } from "electron";
+import { fetchAvailableModels, testTextConnection } from "./core/ai";
+import { BitMonEngine } from "./core/engine";
+import {
+  analyzeDocOrCode,
+  computeProficiencies,
+  diagnoseLogOrText,
+  executeOrganizePlan,
+  inspectSystemHealth,
+  OrganizeMoveItem,
+  previewOrganizeDirectory,
+  scanSpaceAndDuplicates,
+  undoLastOrganize,
+} from "./core/tools";
+import { AiConfig } from "./core/types";
+
+type WindowMode = "pet" | "ring" | "panel";
+
+const MODE_LAYOUT: Record<WindowMode, { w: number; h: number; ax: number; ay: number }> = {
+  pet: { w: 232, h: 256, ax: 116, ay: 144 },
+  ring: { w: 436, h: 364, ax: 218, ay: 188 },
+  panel: { w: 920, h: 600, ax: 156, ay: 208 },
+};
+
+let mainWin: BrowserWindow | null = null;
+let currentMode: WindowMode = "pet";
+let engine: BitMonEngine;
+
+function decodeBufferToRgba(buf: Buffer): { width: number; height: number; rgba: Uint8Array } {
+  const img = nativeImage.createFromBuffer(buf);
+  const { width, height } = img.getSize();
+  if (width === 0 || height === 0) {
+    throw new Error("无法解码外部图像尺寸");
+  }
+  const bgra = img.toBitmap();
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0; i < rgba.length; i += 4) {
+    rgba[i] = bgra[i + 2];
+    rgba[i + 1] = bgra[i + 1];
+    rgba[i + 2] = bgra[i];
+    rgba[i + 3] = bgra[i + 3];
+  }
+  return { width, height, rgba };
+}
+
+
+async function rasterizeSvgInWindow(safeSvg: string): Promise<{ width: number; height: number; rgba: Uint8Array }> {
+  if (!mainWin || mainWin.isDestroyed()) {
+    throw new Error("渲染窗口不可用，无法光栅化 SVG");
+  }
+  const script = `(() => new Promise((resolve, reject) => {
+    try {
+      const svgText = ${JSON.stringify(safeSvg)};
+      const blob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const c = document.createElement("canvas");
+          c.width = 256; c.height = 256;
+          const ctx = c.getContext("2d");
+          ctx.clearRect(0, 0, 256, 256);
+          ctx.drawImage(img, 0, 0, 256, 256);
+          URL.revokeObjectURL(url);
+          resolve(c.toDataURL("image/png").split(",")[1]);
+        } catch (e) { URL.revokeObjectURL(url); reject(String(e)); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); reject("SVG 图像加载失败"); };
+      img.src = url;
+    } catch (e) { reject(String(e)); }
+  }))()`;
+  const pngB64: string = await mainWin.webContents.executeJavaScript(script, true);
+  return decodeBufferToRgba(Buffer.from(pngB64, "base64"));
+}
+
+function setWindowMode(nextMode: WindowMode): void {
+  if (!mainWin || nextMode === currentMode) return;
+  const oldBounds = mainWin.getBounds();
+  const prev = MODE_LAYOUT[currentMode];
+  const next = MODE_LAYOUT[nextMode];
+
+  const anchorScreenX = oldBounds.x + prev.ax;
+  const anchorScreenY = oldBounds.y + prev.ay;
+  let nx = Math.round(anchorScreenX - next.ax);
+  let ny = Math.round(anchorScreenY - next.ay);
+
+  const disp = screen.getDisplayNearestPoint({ x: anchorScreenX, y: anchorScreenY });
+  const wa = disp.workArea;
+  nx = Math.max(wa.x, Math.min(wa.x + wa.width - next.w, nx));
+  ny = Math.max(wa.y, Math.min(wa.y + wa.height - next.h, ny));
+
+  currentMode = nextMode;
+  mainWin.setResizable(nextMode === "panel");
+  mainWin.setBounds({ x: nx, y: ny, width: next.w, height: next.h }, false);
+}
+
+function createWindow(): void {
+  const iconPath = path.join(__dirname, "..", "assets", "icon.png");
+  const init = MODE_LAYOUT.pet;
+  const wa = screen.getPrimaryDisplay().workArea;
+
+  mainWin = new BrowserWindow({
+    x: wa.x + wa.width - init.w - 48,
+    y: wa.y + wa.height - init.h - 48,
+    width: init.w,
+    height: init.h,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    alwaysOnTop: true,
+    skipTaskbar: false,
+    backgroundColor: "#00000000",
+    icon: iconPath,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  mainWin.webContents.on("will-navigate", (ev) => {
+    ev.preventDefault();
+  });
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    mainWin.loadURL(process.env.VITE_DEV_SERVER_URL);
+  } else {
+    mainWin.loadFile(path.join(__dirname, "..", "dist", "index.html"));
+  }
+}
+
+app.whenReady().then(() => {
+  const dbPath = path.join(app.getPath("userData"), "bitmon-data.json");
+  engine = new BitMonEngine(dbPath, decodeBufferToRgba, rasterizeSvgInWindow);
+
+  ipcMain.handle("bitmon:snapshot", () => engine.snapshot());
+  ipcMain.handle("bitmon:feed-path", (_ev, filePath: string) => engine.feedFilePath(filePath));
+  ipcMain.handle("bitmon:feed-bytes", (_ev, payload: { name: string; b64: string; size: number }) =>
+    engine.feedRawBytes(payload.name, Buffer.from(payload.b64, "base64"), payload.size)
+  );
+  ipcMain.handle("bitmon:pick-file", async () => {
+    if (!mainWin) return null;
+    const res = await dialog.showOpenDialog(mainWin, {
+      title: "选择要投喂给 BitMon 的文件",
+      properties: ["openFile"],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return engine.feedFilePath(res.filePaths[0]);
+  });
+  ipcMain.handle("bitmon:pick-dir", async () => {
+    if (!mainWin) return null;
+    const res = await dialog.showOpenDialog(mainWin, {
+      title: "选择要投喂给 BitMon 的文件夹",
+      properties: ["openDirectory"],
+    });
+    if (res.canceled || res.filePaths.length === 0) return null;
+    return engine.feedFilePath(res.filePaths[0]);
+  });
+  ipcMain.handle("bitmon:evolve", () => engine.triggerEvolution());
+  ipcMain.handle("bitmon:devolve", (_ev, targetId: string) => engine.devolveToNode(targetId));
+  ipcMain.handle("bitmon:reskin", (_ev, nodeId: string) => engine.reskinNodeWithAi(nodeId));
+  ipcMain.handle("bitmon:new-egg", () => engine.spawnNewEgg());
+  ipcMain.handle("bitmon:save-ai", (_ev, cfg: AiConfig) => engine.saveAiConfig(cfg));
+  ipcMain.handle("bitmon:test-ai", (_ev, cfg: AiConfig) => testTextConnection(cfg));
+  ipcMain.handle("bitmon:list-models", (_ev, cfg: AiConfig) => fetchAvailableModels(cfg));
+  ipcMain.handle("tool:proficiency", () => {
+    const snap = engine.snapshot();
+    return computeProficiencies(snap.currentNode, snap.recentFeeds);
+  });
+  ipcMain.handle("tool:pick-dir-path", async () => {
+    if (!mainWin) return null;
+    const res = await dialog.showOpenDialog(mainWin, { properties: ["openDirectory"] });
+    return res.canceled || !res.filePaths.length ? null : res.filePaths[0];
+  });
+  ipcMain.handle("tool:pick-file-path", async () => {
+    if (!mainWin) return null;
+    const res = await dialog.showOpenDialog(mainWin, { properties: ["openFile"] });
+    return res.canceled || !res.filePaths.length ? null : res.filePaths[0];
+  });
+  ipcMain.handle("tool:sys-health", async (_ev, port: number | null) => {
+    const snap = engine.snapshot();
+    const prof = computeProficiencies(snap.currentNode, snap.recentFeeds);
+    return inspectSystemHealth(port, prof.sysInspector.level, snap.currentNode.speciesName);
+  });
+  ipcMain.handle("tool:scan-space", (_ev, dirPath: string) => {
+    const snap = engine.snapshot();
+    const prof = computeProficiencies(snap.currentNode, snap.recentFeeds);
+    return scanSpaceAndDuplicates(dirPath, prof.spaceHunter.level, snap.currentNode.speciesName);
+  });
+  ipcMain.handle("tool:trash-files", async (_ev, paths: string[]) => {
+    let trashed = 0;
+    for (const fp of paths) {
+      try {
+        await shell.trashItem(fp);
+        trashed++;
+      } catch {
+        // skip
+      }
+    }
+    return { trashed };
+  });
+  ipcMain.handle("tool:org-preview", (_ev, dirPath: string) => {
+    const snap = engine.snapshot();
+    return previewOrganizeDirectory(dirPath, snap.currentNode.speciesName);
+  });
+  ipcMain.handle("tool:org-exec", (_ev, moves: OrganizeMoveItem[]) => executeOrganizePlan(moves));
+  ipcMain.handle("tool:org-undo", () => undoLastOrganize());
+  ipcMain.handle("tool:diag-log", async (_ev, input: { filePath?: string; rawText?: string }) => {
+    const snap = engine.snapshot();
+    const prof = computeProficiencies(snap.currentNode, snap.recentFeeds);
+    return diagnoseLogOrText(input, snap.aiConfig, snap.currentNode.speciesName, prof.logDoctor.level);
+  });
+  ipcMain.handle("tool:doc-code", async (_ev, input: { filePath?: string; rawText?: string; action: "summary" | "format_json" | "code_review" }) => {
+    const snap = engine.snapshot();
+    const prof = computeProficiencies(snap.currentNode, snap.recentFeeds);
+    return analyzeDocOrCode(input, snap.aiConfig, snap.currentNode.speciesName, prof.docCoder.level);
+  });
+  ipcMain.handle("bitmon:set-autorange", (_ev, enabled: boolean) => engine.setAutoForage(enabled));
+  ipcMain.handle("bitmon:tick-life", () => engine.tickLife());
+  ipcMain.handle("bitmon:arena", (_ev, leftId: string, rightId: string) =>
+    engine.runArenaBattle(leftId, rightId)
+  );
+  ipcMain.handle("bitmon:equip-skills", (_ev, nodeId: string, skillIds: string[]) =>
+    engine.equipNodeSkills(nodeId, skillIds)
+  );
+  ipcMain.handle("bitmon:manual-start", (_ev, leftId: string, rightId: string) =>
+    engine.startManualBattle(leftId, rightId)
+  );
+  ipcMain.handle("bitmon:manual-step", (_ev, sessionId: string, action: { type: "basic" | "skill" | "auto"; skillIndex?: number }) =>
+    engine.stepManualBattle(sessionId, action)
+  );
+  ipcMain.handle("bitmon:p2p-fighter", () => engine.getP2pFighterPayload());
+  ipcMain.handle("bitmon:p2p-host-start", (_ev, guest: any) => engine.startP2pHostBattle(guest));
+  ipcMain.handle("bitmon:p2p-host-step", (_ev, sessionId: string, hostAction: any, guestAction: any) =>
+    engine.stepP2pHostBattle(sessionId, hostAction, guestAction)
+  );
+  ipcMain.handle("bitmon:p2p-settle", (_ev, req: any) => engine.settleP2pBattle(req));
+
+  ipcMain.handle("win:set-mode", (_ev, mode: WindowMode) => setWindowMode(mode));
+  ipcMain.handle("win:get-pos", () => {
+    if (!mainWin) return { x: 0, y: 0 };
+    const b = mainWin.getBounds();
+    return { x: b.x, y: b.y };
+  });
+  ipcMain.handle("win:move-to", (_ev, x: number, y: number) => {
+    if (!mainWin) return;
+    mainWin.setPosition(Math.round(x), Math.round(y), false);
+  });
+  ipcMain.handle("win:set-pinned", (_ev, pinned: boolean) => {
+    mainWin?.setAlwaysOnTop(pinned);
+  });
+  ipcMain.handle("win:minimize", () => mainWin?.minimize());
+  ipcMain.handle("win:close", () => mainWin?.close());
+
+  createWindow();
+});
+
+app.on("window-all-closed", () => {
+  app.quit();
+});
