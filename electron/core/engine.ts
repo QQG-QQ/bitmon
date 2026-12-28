@@ -63,11 +63,29 @@ interface PersistedDb {
   aiConfig: AiConfig;
 }
 
+export interface EngineHooks {
+  beforeFeed?: (digest: FileDigest, active: ActiveState) => void;
+  afterFeed?: (res: FeedResponse, active: ActiveState, node: MonsterNode) => void;
+  beforeEvolve?: (ctx: {
+    current: MonsterNode;
+    nextStage: number;
+    ecology: Ecology;
+    stats: Stats;
+    powerBudget: number;
+    outcome: EvolutionOutcome;
+  }) => void;
+  afterEvolve?: (res: EvolveResponse) => void;
+  beforeBattle?: (left: BattleFighter, right: BattleFighter) => void;
+  afterBattle?: (res: BattleResult) => void;
+  onTickLife?: (snap: GameSnapshot) => void;
+}
+
 export class BitMonEngine {
   private dbPath: string | null;
   private db: PersistedDb;
   private imageDecoder: ImageDecoder;
   private svgRasterizer?: SvgRasterizer;
+  private hooks: Array<{ name: keyof EngineHooks; fn: (...args: any[]) => any }> = [];
 
   constructor(dbPath: string | null, imageDecoder: ImageDecoder, svgRasterizer?: SvgRasterizer) {
     this.dbPath = dbPath;
@@ -145,6 +163,38 @@ export class BitMonEngine {
     const tmp = `${this.dbPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
     fs.renameSync(tmp, this.dbPath);
+  }
+
+  registerHook<K extends keyof EngineHooks>(name: K, fn: NonNullable<EngineHooks[K]>): () => void {
+    const entry = { name, fn: fn as (...args: any[]) => any };
+    this.hooks.push(entry);
+    return () => {
+      const idx = this.hooks.indexOf(entry);
+      if (idx >= 0) this.hooks.splice(idx, 1);
+    };
+  }
+
+  clearHooks(): void {
+    this.hooks = [];
+  }
+
+  private runHooks(name: keyof EngineHooks, ...args: any[]): void {
+    for (const h of this.hooks) {
+      if (h.name !== name) continue;
+      try {
+        h.fn(...args);
+      } catch {
+        // isolate hook error from crashing engine
+      }
+    }
+  }
+
+  getLiveDb(): PersistedDb {
+    return this.db;
+  }
+
+  persistNow(): void {
+    this.persist();
   }
 
   snapshot(): GameSnapshot {
@@ -382,6 +432,7 @@ export class BitMonEngine {
 
     const active = this.db.active;
     const current = this.findNode(active.currentNodeId);
+    this.runHooks("beforeFeed", digest, active);
     const purity = digest.purity ?? 0.65;
     const rawCondensed = digest.condensedKB ?? Math.max(1, Math.round(digest.sizeBytes / 1024));
     let energyGain = isAutoForage
@@ -483,7 +534,10 @@ export class BitMonEngine {
     }
 
     this.persist();
-    return { digest, energyGain, repeated: false, learnedSkill, snapshot: this.snapshot() };
+    const feedRes: FeedResponse = { digest, energyGain, repeated: false, learnedSkill, snapshot: this.snapshot() };
+    this.runHooks("afterFeed", feedRes, active, current);
+    feedRes.snapshot = this.snapshot();
+    return feedRes;
   }
 
   async triggerEvolution(): Promise<EvolveResponse> {
@@ -529,6 +583,8 @@ export class BitMonEngine {
       spd: Math.round(baseStats.spd * distillMult),
     };
     const powerBudget = Math.round(stagePowerBudget(nextStage) * outcomeBudgetMultiplier(outcome, rareBadges) * distillMult);
+    const evCtx = { current, nextStage, ecology, stats, powerBudget, outcome };
+    this.runHooks("beforeEvolve", evCtx);
     const dataOrgans = condenseDataOrgans(active, ecology, avgPurity);
     const rawBytesFed = active.rawBytesInStage || 0;
     const condensedFedKB = active.energy;
@@ -666,7 +722,10 @@ export class BitMonEngine {
     };
 
     this.persist();
-    return { newNode, notice, snapshot: this.snapshot() };
+    const evRes: EvolveResponse = { newNode, notice, snapshot: this.snapshot() };
+    this.runHooks("afterEvolve", evRes);
+    evRes.snapshot = this.snapshot();
+    return evRes;
   }
 
   devolveToNode(targetNodeId: string): GameSnapshot {
@@ -931,6 +990,8 @@ export class BitMonEngine {
       }
     }
 
+    const snap = this.snapshot();
+    this.runHooks("onTickLife", snap);
     return { snapshot: this.snapshot(), autoFeed };
   }
 
@@ -1071,6 +1132,7 @@ export class BitMonEngine {
     const debuff = leftNodeId === this.db.active.currentNodeId ? this.syncBattleDebuff() : null;
     const left = applyDebuffToFighter(nodeToFighter(this.findNode(leftNodeId)), debuff);
     const right = this.resolveOpponentFighter(rightTargetId);
+    this.runHooks("beforeBattle", left, right);
     return startInteractiveBattle(left, right);
   }
 
@@ -1116,7 +1178,10 @@ export class BitMonEngine {
       right = nodeToFighter(this.findNode(rightTargetId));
     }
 
-    return simulateBattle(left, right);
+    this.runHooks("beforeBattle", left, right);
+    const bRes = simulateBattle(left, right);
+    this.runHooks("afterBattle", bRes);
+    return bRes;
   }
 
 

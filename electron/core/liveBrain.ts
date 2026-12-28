@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { AiConfig, dominantAxis, GameSnapshot } from "./types";
+import type { BitMonEngine, EngineHooks } from "./engine";
 
 export interface LiveBrainGeneration {
   gen: number;
@@ -18,12 +20,23 @@ export interface LiveBrainManifest {
   lastHealthyGen: number;
   bootingGen: number | null;
   autoEvolveOnMonsterEvolve: boolean;
+  unrestrictedMode: boolean;
   generations: LiveBrainGeneration[];
+}
+
+export interface LiveBrainMainStatus {
+  mountedGen: number;
+  ok: boolean;
+  error: string | null;
+  ipcChannels: string[];
+  hookCount: number;
+  childWindowCount: number;
 }
 
 export interface LiveBrainBundle {
   manifest: LiveBrainManifest;
   files: Record<string, string>;
+  mainStatus: LiveBrainMainStatus;
   autoRolledBackFrom?: number | null;
 }
 
@@ -33,11 +46,41 @@ export interface LiveBrainEvolveOutput {
   files: Record<string, string>;
 }
 
-const SEED_BRAIN_MJS = `export function mount(ctx) {
+export interface MainBrainHost {
+  electron: any;
+  getMainWindow: () => any;
+  engine: BitMonEngine;
+  dataDir: string;
+  unrestrictedMode: boolean;
+  registerIpc: (channel: string, handler: (...args: any[]) => any) => void;
+  registerEngineHook: <K extends keyof EngineHooks>(name: K, fn: NonNullable<EngineHooks[K]>) => () => void;
+  createChildWindow: (opts: Record<string, any>, htmlOrUrl?: string) => any;
+  log: (msg: string) => void;
+}
+
+const SEED_MAIN_BRAIN_MJS = `// BitMon Gen-0 Main-Process Live Brain (Node.js + Electron Main)
+export async function mountMain(host) {
+  const cleanups = [];
+  host.registerIpc("ping", () => ({
+    ok: true,
+    gen: "main-live",
+    platform: process.platform,
+    uptimeSec: Math.round(process.uptime()),
+  }));
+  return () => {
+    for (const fn of cleanups) {
+      try { fn(); } catch {}
+    }
+  };
+}
+`;
+
+const SEED_BRAIN_MJS = `// BitMon Gen-0 Renderer Live Brain (Browser ES2022)
+export function mount(ctx) {
   const cleanups = [];
   const offFeed = ctx.onEvent("feed", (payload) => {
     if (payload && payload.energyGain >= 1024) {
-      ctx.setStageBadge("⚡ 大块数据消化中");
+      ctx.setStageBadge("⚡ 大块数据浓缩中");
       const t = setTimeout(() => ctx.setStageBadge(""), 3500);
       cleanups.push(() => clearTimeout(t));
     }
@@ -51,24 +94,17 @@ const SEED_BRAIN_MJS = `export function mount(ctx) {
 }
 `;
 
-const SEED_THEME_CSS = `/* BitMon Gen-0 Live Theme - AI can freely evolve colors, borders, animations, and custom styles here */
-`;
+const SEED_THEME_CSS = `/* BitMon Gen-0 Live Theme */\n`;
 
-const ALLOWED_NAME_RE = /^[a-zA-Z0-9_-]+\.(mjs|js|css|json)$/;
-const FORBIDDEN_PATTERNS = [
-  /child_process/i,
-  /ipcRenderer/i,
-  /saveAiConfig/i,
-  /textApiKey/i,
-  /imageApiKey/i,
-  /require\s*\(\s*["']fs["']\s*\)/i,
-  /process\.exit/i,
-];
+const SAFE_REL_FILE_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*\.(mjs|js|css|json|html|txt)$/;
+const RESTRICTED_PATTERNS = [/child_process/i, /process\.exit/i, /rmSync\s*\(/i, /unlinkSync\s*\(/i];
+const nativeDynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<any>;
 
 export class LiveBrainManager {
   private baseDir: string | null;
   private manifest: LiveBrainManifest;
   private memFiles: Record<string, string> = {
+    "main-brain.mjs": SEED_MAIN_BRAIN_MJS,
     "brain.mjs": SEED_BRAIN_MJS,
     "theme.css": SEED_THEME_CSS,
   };
@@ -76,35 +112,42 @@ export class LiveBrainManager {
   private memStorage: Record<string, unknown> = {};
   private autoRolledBackFrom: number | null = null;
 
+  private mainCleanup: (() => void | Promise<void>) | null = null;
+  private customIpcHandlers: Map<string, (...args: any[]) => any> = new Map();
+  private engineHookUnsubs: Array<() => void> = [];
+  private childWindows: any[] = [];
+  private mainStatus: LiveBrainMainStatus = {
+    mountedGen: -1,
+    ok: true,
+    error: null,
+    ipcChannels: [],
+    hookCount: 0,
+    childWindowCount: 0,
+  };
+
   constructor(userDataDir: string | null) {
     this.baseDir = userDataDir ? path.join(userDataDir, "live-brain") : null;
     this.manifest = this.bootstrap();
   }
 
-  private get manifestPath(): string {
-    return path.join(this.baseDir!, "manifest.json");
+  private get manifestPath(): string { return path.join(this.baseDir!, "manifest.json"); }
+  get currentDir(): string { return path.join(this.baseDir!, "current"); }
+  get dataDir(): string {
+    const dir = this.baseDir ? path.join(this.baseDir, "data") : path.join(process.cwd(), ".live-brain-data");
+    if (this.baseDir) fs.mkdirSync(dir, { recursive: true });
+    return dir;
   }
-
-  private get currentDir(): string {
-    return path.join(this.baseDir!, "current");
-  }
-
-  private get storagePath(): string {
-    return path.join(this.baseDir!, "storage.json");
-  }
-
-  private snapDir(gen: number): string {
-    return path.join(this.baseDir!, "snapshots", `gen_${gen}`);
-  }
+  private get storagePath(): string { return path.join(this.baseDir!, "storage.json"); }
+  private snapDir(gen: number): string { return path.join(this.baseDir!, "snapshots", `gen_${gen}`); }
 
   private bootstrap(): LiveBrainManifest {
     const seedGen: LiveBrainGeneration = {
       gen: 0,
       id: "gen_0",
-      title: "Gen-0 原始活体基线",
-      changelog: "初始纯净内核，等待根据投喂数据进行首次自主软件进化。",
+      title: "Gen-0 双端活体基线",
+      changelog: "前后端双活体初始内核（main-brain.mjs + brain.mjs + theme.css），已解锁档位 3 完全体自主进化。",
       triggerSummary: "出厂初始化",
-      files: ["brain.mjs", "theme.css"],
+      files: ["main-brain.mjs", "brain.mjs", "theme.css"],
       healthy: true,
       createdAt: new Date().toISOString(),
     };
@@ -113,6 +156,7 @@ export class LiveBrainManager {
       lastHealthyGen: 0,
       bootingGen: null,
       autoEvolveOnMonsterEvolve: false,
+      unrestrictedMode: true,
       generations: [seedGen],
     };
 
@@ -123,6 +167,7 @@ export class LiveBrainManager {
 
     fs.mkdirSync(this.currentDir, { recursive: true });
     fs.mkdirSync(this.snapDir(0), { recursive: true });
+    fs.mkdirSync(this.dataDir, { recursive: true });
 
     if (!fs.existsSync(this.manifestPath)) {
       this.writeFilesToDir(this.currentDir, this.memFiles);
@@ -133,9 +178,8 @@ export class LiveBrainManager {
 
     try {
       const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as LiveBrainManifest;
-      if (!Array.isArray(parsed.generations) || parsed.generations.length === 0) {
-        parsed.generations = [seedGen];
-      }
+      if (typeof parsed.unrestrictedMode !== "boolean") parsed.unrestrictedMode = true;
+      if (!Array.isArray(parsed.generations) || parsed.generations.length === 0) parsed.generations = [seedGen];
       if (parsed.bootingGen !== null && parsed.bootingGen !== undefined) {
         const failedGen = parsed.bootingGen;
         const safeGen = parsed.lastHealthyGen ?? 0;
@@ -149,6 +193,11 @@ export class LiveBrainManager {
           if (g) g.healthy = false;
           this.saveManifest(parsed);
         }
+      }
+      const cur = this.readDirFiles(this.currentDir);
+      if (!cur["main-brain.mjs"]) {
+        cur["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
+        this.writeFilesToDir(this.currentDir, cur);
       }
       return parsed;
     } catch {
@@ -169,25 +218,23 @@ export class LiveBrainManager {
   }
 
   private writeFilesToDir(dir: string, files: Record<string, string>): void {
+    if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { recursive: true });
-    for (const existing of fs.readdirSync(dir)) {
-      const p = path.join(dir, existing);
-      if (fs.statSync(p).isFile()) fs.unlinkSync(p);
-    }
-    for (const [name, content] of Object.entries(files)) {
-      fs.writeFileSync(path.join(dir, name), content, "utf8");
+    for (const [rel, content] of Object.entries(files)) {
+      const full = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, content, "utf8");
     }
   }
 
-  private readDirFiles(dir: string): Record<string, string> {
+  private readDirFiles(dir: string, prefix = ""): Record<string, string> {
     const out: Record<string, string> = {};
     if (!fs.existsSync(dir)) return out;
-    for (const name of fs.readdirSync(dir)) {
-      if (!ALLOWED_NAME_RE.test(name)) continue;
-      const p = path.join(dir, name);
-      if (fs.statSync(p).isFile()) {
-        out[name] = fs.readFileSync(p, "utf8");
-      }
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) Object.assign(out, this.readDirFiles(full, rel));
+      else if (ent.isFile() && SAFE_REL_FILE_RE.test(rel)) out[rel] = fs.readFileSync(full, "utf8");
     }
     return out;
   }
@@ -205,18 +252,15 @@ export class LiveBrainManager {
 
   getBundle(): LiveBrainBundle {
     const files = this.baseDir ? this.readDirFiles(this.currentDir) : { ...this.memFiles };
-    if (!files["brain.mjs"]) {
-      files["brain.mjs"] = SEED_BRAIN_MJS;
-      files["theme.css"] = files["theme.css"] || SEED_THEME_CSS;
-    }
+    if (!files["main-brain.mjs"]) files["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
+    if (!files["brain.mjs"]) files["brain.mjs"] = SEED_BRAIN_MJS;
+    if (files["theme.css"] === undefined) files["theme.css"] = SEED_THEME_CSS;
     const rolled = this.autoRolledBackFrom;
     this.autoRolledBackFrom = null;
     return {
-      manifest: {
-        ...this.manifest,
-        generations: this.manifest.generations.map((g) => ({ ...g })),
-      },
+      manifest: { ...this.manifest, generations: this.manifest.generations.map((g) => ({ ...g })) },
       files,
+      mainStatus: { ...this.mainStatus, ipcChannels: [...this.mainStatus.ipcChannels] },
       autoRolledBackFrom: rolled,
     };
   }
@@ -243,16 +287,15 @@ export class LiveBrainManager {
     return this.manifest;
   }
 
-  commitGeneration(
-    title: string,
-    changelog: string,
-    triggerSummary: string,
-    files: Record<string, string>
-  ): LiveBrainBundle {
-    const sanitized = validateLiveBrainFiles(files);
-    const nextGen =
-      this.manifest.generations.reduce((mx, g) => Math.max(mx, g.gen), 0) + 1;
+  setUnrestrictedMode(enabled: boolean): LiveBrainManifest {
+    this.manifest.unrestrictedMode = Boolean(enabled);
+    this.saveManifest(this.manifest);
+    return this.manifest;
+  }
 
+  commitGeneration(title: string, changelog: string, triggerSummary: string, files: Record<string, string>): LiveBrainBundle {
+    const sanitized = validateLiveBrainFiles(files, this.manifest.unrestrictedMode);
+    const nextGen = this.manifest.generations.reduce((mx, g) => Math.max(mx, g.gen), 0) + 1;
     if (this.baseDir) {
       this.writeFilesToDir(this.snapDir(nextGen), sanitized);
       this.writeFilesToDir(this.currentDir, sanitized);
@@ -260,21 +303,19 @@ export class LiveBrainManager {
       this.memSnapshots.set(nextGen, { ...sanitized });
       this.memFiles = { ...sanitized };
     }
-
     const rec: LiveBrainGeneration = {
       gen: nextGen,
       id: `gen_${nextGen}`,
-      title: (title || `Gen-${nextGen} 自主进化`).slice(0, 48),
-      changelog: (changelog || "AI 自主改写了活体内核代码").slice(0, 320),
-      triggerSummary: (triggerSummary || "手动触发").slice(0, 120),
+      title: (title || `Gen-${nextGen} 自主进化`).slice(0, 64),
+      changelog: (changelog || "AI 自主改写了前后端双活体代码").slice(0, 480),
+      triggerSummary: (triggerSummary || "手动触发").slice(0, 140),
       files: Object.keys(sanitized),
       healthy: true,
       createdAt: new Date().toISOString(),
     };
     this.manifest.generations.push(rec);
-    if (this.manifest.generations.length > 30) {
-      const keep = [this.manifest.generations[0], ...this.manifest.generations.slice(-29)];
-      this.manifest.generations = keep;
+    if (this.manifest.generations.length > 50) {
+      this.manifest.generations = [this.manifest.generations[0], ...this.manifest.generations.slice(-49)];
     }
     this.manifest.currentGen = nextGen;
     this.manifest.bootingGen = nextGen;
@@ -285,11 +326,9 @@ export class LiveBrainManager {
   rollbackTo(targetGen: number): LiveBrainBundle {
     const snap = this.readSnapshotFiles(targetGen);
     if (!snap) throw new Error(`未找到世代快照 Gen-${targetGen}`);
-    if (this.baseDir) {
-      this.writeFilesToDir(this.currentDir, snap);
-    } else {
-      this.memFiles = { ...snap };
-    }
+    if (!snap["main-brain.mjs"]) snap["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
+    if (this.baseDir) this.writeFilesToDir(this.currentDir, snap);
+    else this.memFiles = { ...snap };
     this.manifest.currentGen = targetGen;
     this.manifest.lastHealthyGen = targetGen;
     this.manifest.bootingGen = null;
@@ -297,163 +336,201 @@ export class LiveBrainManager {
     return this.getBundle();
   }
 
+  async unmountMainBrain(): Promise<void> {
+    if (this.mainCleanup) {
+      try { await this.mainCleanup(); } catch { /* ignore */ }
+      this.mainCleanup = null;
+    }
+    for (const unsub of this.engineHookUnsubs) {
+      try { unsub(); } catch { /* ignore */ }
+    }
+    this.engineHookUnsubs = [];
+    this.customIpcHandlers.clear();
+    for (const w of this.childWindows) {
+      try { if (w && !w.isDestroyed?.()) w.close(); } catch { /* ignore */ }
+    }
+    this.childWindows = [];
+  }
+
+  async mountMainBrain(engine: BitMonEngine, electronMod: any, getMainWindow: () => any): Promise<LiveBrainMainStatus> {
+    await this.unmountMainBrain();
+    const gen = this.manifest.currentGen;
+    const files = this.baseDir ? this.readDirFiles(this.currentDir) : { ...this.memFiles };
+    const entryCode = files["main-brain.mjs"] || SEED_MAIN_BRAIN_MJS;
+
+    const host: MainBrainHost = {
+      electron: electronMod,
+      getMainWindow,
+      engine,
+      dataDir: this.dataDir,
+      unrestrictedMode: this.manifest.unrestrictedMode,
+      registerIpc: (channel: string, handler: (...args: any[]) => any) => {
+        const clean = String(channel || "").trim();
+        if (clean && typeof handler === "function") this.customIpcHandlers.set(clean, handler);
+      },
+      registerEngineHook: (name, fn) => {
+        const unsub = engine.registerHook(name, fn);
+        this.engineHookUnsubs.push(unsub);
+        return unsub;
+      },
+      createChildWindow: (opts: Record<string, any>, htmlOrUrl?: string) => {
+        if (!electronMod?.BrowserWindow) throw new Error("当前环境不支持 BrowserWindow");
+        const win = new electronMod.BrowserWindow({ width: 480, height: 360, backgroundColor: "#0b111c", ...opts });
+        this.childWindows.push(win);
+        if (htmlOrUrl) {
+          if (/^https?:\/\//i.test(htmlOrUrl)) void win.loadURL(htmlOrUrl);
+          else void win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(htmlOrUrl)}`);
+        }
+        return win;
+      },
+      log: (msg: string) => console.log(`[live-brain Gen-${gen}] ${msg}`),
+    };
+
+    try {
+      let mod: any;
+      if (this.baseDir) {
+        const entryPath = path.join(this.currentDir, "main-brain.mjs");
+        if (!fs.existsSync(entryPath)) fs.writeFileSync(entryPath, entryCode, "utf8");
+        mod = await nativeDynamicImport(`${pathToFileURL(entryPath).href}?gen=${gen}&t=${Date.now()}`);
+      } else {
+        mod = await nativeDynamicImport(`data:text/javascript;base64,${Buffer.from(entryCode, "utf8").toString("base64")}`);
+      }
+      const mountFn = typeof mod.mountMain === "function" ? mod.mountMain : typeof mod.default === "function" ? mod.default : null;
+      if (!mountFn) throw new Error("main-brain.mjs 必须导出 mountMain(host) 函数");
+      const cleanup = await mountFn(host);
+      if (typeof cleanup === "function") this.mainCleanup = cleanup;
+      this.mainStatus = {
+        mountedGen: gen,
+        ok: true,
+        error: null,
+        ipcChannels: Array.from(this.customIpcHandlers.keys()),
+        hookCount: this.engineHookUnsubs.length,
+        childWindowCount: this.childWindows.length,
+      };
+      return this.mainStatus;
+    } catch (err: any) {
+      await this.unmountMainBrain();
+      this.mainStatus = {
+        mountedGen: gen,
+        ok: false,
+        error: err?.stack || err?.message || String(err),
+        ipcChannels: [],
+        hookCount: 0,
+        childWindowCount: 0,
+      };
+      return this.mainStatus;
+    }
+  }
+
+  async invokeCustomIpc(channel: string, args: any[]): Promise<any> {
+    const fn = this.customIpcHandlers.get(String(channel || "").trim());
+    if (!fn) throw new Error(`未找到主进程活体接口: ${channel}`);
+    return await fn(...(Array.isArray(args) ? args : []));
+  }
+
   getStorageAll(): Record<string, unknown> {
     if (!this.baseDir) return { ...this.memStorage };
     try {
-      if (fs.existsSync(this.storagePath)) {
-        return JSON.parse(fs.readFileSync(this.storagePath, "utf8")) as Record<string, unknown>;
-      }
-    } catch {
-      // ignore corrupted storage
-    }
+      if (fs.existsSync(this.storagePath)) return JSON.parse(fs.readFileSync(this.storagePath, "utf8"));
+    } catch { /* ignore */ }
     return {};
   }
 
   setStorageKey(key: string, value: unknown): void {
-    const safeKey = String(key || "").slice(0, 64);
+    const safeKey = String(key || "").slice(0, 128);
     if (!safeKey) return;
     const all = this.getStorageAll();
     all[safeKey] = value;
-    const raw = JSON.stringify(all);
-    if (raw.length > 262_144) {
-      throw new Error("活体模块本地存储已达 256 KB 上限");
-    }
-    if (!this.baseDir) {
-      this.memStorage = all;
-      return;
-    }
+    if (!this.baseDir) { this.memStorage = all; return; }
     fs.mkdirSync(this.baseDir, { recursive: true });
-    fs.writeFileSync(this.storagePath, raw, "utf8");
+    fs.writeFileSync(this.storagePath, JSON.stringify(all), "utf8");
   }
 }
 
-export function validateLiveBrainFiles(files: Record<string, string>): Record<string, string> {
-  if (!files || typeof files !== "object") {
-    throw new Error("AI 返回的代码文件为空");
-  }
+export function validateLiveBrainFiles(files: Record<string, string>, unrestrictedMode = true): Record<string, string> {
+  if (!files || typeof files !== "object") throw new Error("AI 返回的代码文件为空");
   const names = Object.keys(files);
-  if (names.length === 0 || names.length > 12) {
-    throw new Error("活体代码文件数量需在 1 ~ 12 个之间");
-  }
-  let totalLen = 0;
+  if (names.length === 0) throw new Error("活体代码至少需要包含 1 个文件");
   const out: Record<string, string> = {};
-  for (const name of names) {
-    if (!ALLOWED_NAME_RE.test(name)) {
-      throw new Error(`不允许的活体文件名: ${name}`);
-    }
-    const content = String(files[name] ?? "");
-    totalLen += content.length;
-    if (totalLen > 512_000) {
-      throw new Error("活体内核代码总大小超过 512 KB 上限");
-    }
-    for (const pat of FORBIDDEN_PATTERNS) {
-      if (pat.test(content)) {
-        throw new Error(`活体代码触发安全拦截规则 (${pat.source}) in ${name}`);
+  for (const rawName of names) {
+    const name = rawName.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!SAFE_REL_FILE_RE.test(name) || name.includes("..")) throw new Error(`不允许的活体相对路径: ${rawName}`);
+    const content = String(files[rawName] ?? "");
+    if (!unrestrictedMode) {
+      for (const pat of RESTRICTED_PATTERNS) {
+        if (pat.test(content)) throw new Error(`受限模式安全拦截 (${pat.source}) in ${name}`);
       }
     }
     out[name] = content;
   }
-  if (!out["brain.mjs"]) {
-    throw new Error("活体内核必须包含入口文件 brain.mjs");
+  if (!out["main-brain.mjs"]) out["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
+  if (!out["brain.mjs"]) out["brain.mjs"] = SEED_BRAIN_MJS;
+  if (out["theme.css"] === undefined) out["theme.css"] = SEED_THEME_CSS;
+  if (!/export\s+(async\s+)?function\s+mountMain\b|export\s+const\s+mountMain\b|export\s+default\b/.test(out["main-brain.mjs"])) {
+    throw new Error("main-brain.mjs 必须导出 mountMain(host) 函数");
   }
   if (!/export\s+(async\s+)?function\s+mount\b|export\s+const\s+mount\b|export\s+default\b/.test(out["brain.mjs"])) {
     throw new Error("brain.mjs 必须导出 mount(ctx) 函数");
   }
-  if (!out["theme.css"]) {
-    out["theme.css"] = SEED_THEME_CSS;
-  }
   return out;
 }
 
-const LIVE_API_SPEC = `
-=== BitMon Live Brain Host API (ctx) ===
-Entrypoint: brain.mjs MUST export \`export function mount(ctx) { ... return () => { /* cleanup */ }; }\`
-You may also edit \`theme.css\` to evolve BitMon's real visual theme, CSS variables (--bg-main, --bg-panel, --border-pixel, --accent-green, --accent-cyan, --accent-amber), borders, animations, or custom classes, and create helper .mjs modules imported via \`./helper.mjs\`.
+const DUAL_LIVE_API_SPEC = `
+=== BitMon Tier-3 UNRESTRICTED Dual-Process Live Brain Architecture ===
+You have FULL freedom across BOTH Electron Main Process (Node.js) AND Renderer UI (Browser ES2022). NO tab limits, NO storage caps, NO feature blacklist!
 
-Available methods on \`ctx\`:
-1. ctx.registerTab({ id: string, label: string, render: (container: HTMLElement, ctx) => (() => void) | void })
-   - Adds a REAL first-class top-level tab directly into BitMon's main console!
-   - Build rich interactive UI inside \`container\` using standard DOM, Canvas 2D, SVG, Web Audio API, timers, keyboard/mouse events. Return an optional unmount cleanup function.
-2. ctx.registerRingAction({ id: string, label: string, onClick: () => void })
-   - Adds a live circular button around the floating desktop pet when clicked!
-3. ctx.registerPetOverlay((container: HTMLElement, ctx) => (() => void) | void)
-   - Mounts a live visual overlay (e.g. pointer-events:none Canvas particles, aura, HUD) directly on top of the desktop pet!
-4. ctx.registerStageWidget((container: HTMLElement, ctx) => (() => void) | void)
-   - Mounts a compact interactive widget inside the left pet stage column!
-5. ctx.setStageBadge(text: string)
-   - Displays a custom status pill on the pet stage.
-6. ctx.onEvent(eventName: "feed" | "evolve" | "battle" | "tick", handler: (payload) => void): () => void
-   - Subscribe to real software events! Return value is the unsubscribe function.
-7. ctx.getSnapshot() -> live GameSnapshot (currentNode, active, nodes, edges, recentFeeds)
-8. ctx.speak(msg: string, ms?: number) / ctx.toast(msg: string)
-9. ctx.storage.get(key: string): Promise<any> / ctx.storage.set(key: string, val: any): Promise<void>
-10. ctx.callAiText(prompt: string): Promise<string>
-   - Allows your evolved features to call the user's AI directly!
-11. ctx.pickReadOnlyFile(): Promise<{ name: string; ext: string; sizeBytes: number; text: string } | null>
-   - Opens a user-approved read-only file picker so your evolved tool can inspect real local files safely!
+1. \`main-brain.mjs\` (Runs LIVE in Electron Node.js Main Process as native ES Module):
+   - Export \`export async function mountMain(host) { ... return () => {}; }\`
+   - May import ANY Node built-in (\`node:fs\`, \`node:os\`, \`node:path\`, \`node:child_process\`, \`node:http\`, \`node:crypto\`, etc.).
+   - \`host.engine\`: live BitMonEngine (\`getLiveDb()\`, \`persistNow()\`, \`snapshot()\`).
+   - \`host.registerEngineHook(name, fn)\`: intercept & mutate core rules!
+     Hooks: "beforeFeed"(digest,active), "afterFeed"(res,active,node), "beforeEvolve"(ctx), "afterEvolve"(res), "beforeBattle"(left,right), "afterBattle"(res), "onTickLife"(snap).
+   - \`host.registerIpc(channel, async (...args) => result)\`: expose any backend capability to renderer \`ctx.invokeMain(channel, ...args)\`.
+   - \`host.createChildWindow(opts, htmlOrUrl)\`: spawn independent desktop windows.
+   - \`host.electron\`: full Electron module; \`host.dataDir\`: unlimited persistent data directory.
 
-CRITICAL RULES:
-- Use pure vanilla browser ES2022 JS (no TypeScript syntax, no npm package imports, no JSX).
-- Always clean up intervals, event listeners, AudioContext, and RAF loops in the cleanup callback returned by mount() and render().
-- Keep existing great features from previous generations unless intentionally upgrading them, AND invent genuinely new useful/fun capabilities inspired by the user's fed data!
-- Ensure zero syntax errors, zero undefined references, and sleek dark retro-cyber styling matching BitMon.
+2. \`brain.mjs\` (Runs LIVE in Renderer as native ES Module):
+   - Export \`export function mount(ctx) { ... return () => {}; }\`
+   - \`ctx.invokeMain(channel, ...args)\`: call custom IPC from \`main-brain.mjs\`.
+   - \`ctx.registerTab({ id, label, render(container, ctx) })\`: unlimited tabs.
+   - \`ctx.takeoverRoot(render(container, ctx))\`: OPTIONAL radical full-app UI takeover (pass null to restore).
+   - \`ctx.registerRingAction\`, \`ctx.registerPetOverlay\`, \`ctx.registerStageWidget\`, \`ctx.setStageBadge\`, \`ctx.onEvent\`, \`ctx.getSnapshot\`, \`ctx.speak\`, \`ctx.toast\`, \`ctx.storage.get/set\`, \`ctx.callAiText\`, \`ctx.pickReadOnlyFile\`.
+
+3. \`theme.css\`: live CSS injected into document. Additional helper .mjs files allowed (e.g. \`modules/sim.mjs\`).
+Rules: valid ES2022 JS (no TS/JSX/npm imports), clean up timers/listeners/servers in cleanup callbacks, preserve useful existing evolved features while boldly evolving new cross-process rules/UI/tools!
 `;
 
-async function callUnifiedTextAi(
-  cfg: AiConfig,
-  systemPrompt: string,
-  userPrompt: string,
-  timeoutMs = 110_000
-): Promise<string> {
-  if (!cfg.enabled || !cfg.textApiKey.trim()) {
-    throw new Error("请先在「AI 混合」页面配置并启用 AI 接口（Base URL + API Key）");
-  }
+async function callUnifiedTextAi(cfg: AiConfig, systemPrompt: string, userPrompt: string, timeoutMs = 130_000): Promise<string> {
+  if (!cfg.enabled || !cfg.textApiKey.trim()) throw new Error("请先在「AI 混合」页面配置并启用 AI 接口");
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     if (cfg.textProvider === "gemini") {
       const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
       const model = cfg.textModel || "gemini-2.5-flash";
-      const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`;
-      const res = await fetch(url, {
-        method: "POST",
-        signal: ac.signal,
-        headers: { "Content-Type": "application/json" },
+      const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
+        method: "POST", signal: ac.signal, headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature: 0.75, responseMimeType: "application/json" },
+          generationConfig: { temperature: 0.78, responseMimeType: "application/json" },
         }),
       });
-      if (!res.ok) {
-        const body = (await res.text()).slice(0, 260);
-        throw new Error(`Gemini 接口状态 ${res.status}: ${body}`);
-      }
+      if (!res.ok) throw new Error(`Gemini 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
       const data = (await res.json()) as any;
       return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "");
     } else {
       const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
       const model = cfg.textModel || "gpt-4o-mini";
       const res = await fetch(`${base}/chat/completions`, {
-        method: "POST",
-        signal: ac.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.textApiKey.trim()}`,
-        },
+        method: "POST", signal: ac.signal,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
         body: JSON.stringify({
-          model,
-          temperature: 0.75,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
+          model, temperature: 0.78,
+          messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
         }),
       });
-      if (!res.ok) {
-        const body = (await res.text()).slice(0, 260);
-        throw new Error(`AI 接口状态 ${res.status}: ${body}`);
-      }
+      if (!res.ok) throw new Error(`AI 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
       const data = (await res.json()) as any;
       return String(data?.choices?.[0]?.message?.content || "");
     }
@@ -462,25 +539,19 @@ async function callUnifiedTextAi(
   }
 }
 
-function parseJsonStrict(raw: string): LiveBrainEvolveOutput {
+function parseJsonStrict(raw: string, unrestrictedMode: boolean): LiveBrainEvolveOutput {
   const cleaned = raw.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
   const s = cleaned.indexOf("{");
   const e = cleaned.lastIndexOf("}");
-  if (s < 0 || e <= s) {
-    throw new Error("AI 未返回合法的 JSON 结构");
-  }
+  if (s < 0 || e <= s) throw new Error("AI 未返回合法的 JSON 结构");
   const obj = JSON.parse(cleaned.slice(s, e + 1)) as any;
-  if (!obj || typeof obj.files !== "object") {
-    throw new Error("AI 返回的 JSON 缺少 files 代码映射");
-  }
+  if (!obj || typeof obj.files !== "object") throw new Error("AI 返回 JSON 缺少 files 字段");
   const files: Record<string, string> = {};
-  for (const [k, v] of Object.entries(obj.files)) {
-    if (typeof v === "string") files[k] = v;
-  }
+  for (const [k, v] of Object.entries(obj.files)) if (typeof v === "string") files[k] = v;
   return {
-    title: String(obj.title || "自主进化世代"),
-    changelog: String(obj.changelog || "AI 自主改写了软件活体内核"),
-    files: validateLiveBrainFiles(files),
+    title: String(obj.title || "双端自主进化世代"),
+    changelog: String(obj.changelog || "AI 自主改写了前后端双活体内核"),
+    files: validateLiveBrainFiles(files, unrestrictedMode),
   };
 }
 
@@ -489,93 +560,65 @@ export async function evolveLiveBrainWithAi(
   snapshot: GameSnapshot,
   currentFiles: Record<string, string>,
   currentGen: number,
+  unrestrictedMode: boolean,
   userDirective?: string
 ): Promise<LiveBrainEvolveOutput> {
   const node = snapshot.currentNode;
   const active = snapshot.active;
   const dom = dominantAxis(node.ecology);
-  const dietTop = Object.entries(active.pendingDiet || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 8)
-    .map(([ext, cnt]) => `.${ext}×${cnt}`);
-  const flavorTop = Object.entries(active.pendingFlavors || {})
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([k, v]) => `${k}×${v}`);
+  const dietTop = Object.entries(active.pendingDiet || {}).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([ext, cnt]) => `.${ext}×${cnt}`);
+  const flavorTop = Object.entries(active.pendingFlavors || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}×${v}`);
   const organs = (node.dataOrgans || []).map((o) => `${o.name}(${o.summary})`);
 
-  const systemPrompt =
-    "You are the autonomous self-evolving software core of BitMon. You literally rewrite and expand BitMon's own live ES module source code based on the real data the user feeds to their digital monster. Output STRICT JSON ONLY (no markdown fences).";
-
+  const systemPrompt = "You are BitMon's unrestricted dual-process self-evolving software intelligence. Directly rewrite BOTH Electron Node.js main process (main-brain.mjs) AND browser UI (brain.mjs + theme.css) based on fed data. Output STRICT JSON ONLY.";
   const userPrompt = [
-    LIVE_API_SPEC,
-    `\n=== Current Monster & Fed Data Context ===`,
-    `Current Software Generation: Gen-${currentGen}`,
-    `Monster: S${node.stage} ${node.speciesName} (Dominant Axis: ${dom})`,
-    `6-Axis Ecology: ${JSON.stringify(node.ecology)}`,
-    `Data Organs: ${organs.join(", ") || "none"}`,
-    `Fed File Extensions: ${dietTop.join(", ") || "none yet"}`,
-    `Detected Sub-Flavors: ${flavorTop.join(", ") || "none"}`,
-    `Recent Feeds: ${snapshot.recentFeeds.slice(0, 6).map((f) => `.${f.ext}(${f.dominantAxis})`).join(", ") || "none"}`,
+    DUAL_LIVE_API_SPEC,
+    `Permission Mode: ${unrestrictedMode ? "TIER-3 UNRESTRICTED" : "SAFE MODE"}`,
+    `Current Gen: Gen-${currentGen} | Monster: S${node.stage} ${node.speciesName} (${dom})`,
+    `Ecology: ${JSON.stringify(node.ecology)} | Organs: ${organs.join(", ") || "none"}`,
+    `Diet: ${dietTop.join(", ") || "none"} | Flavors: ${flavorTop.join(", ") || "none"}`,
     userDirective?.trim()
-      ? `User Optional Inspiration / Request: ${userDirective.trim()}`
-      : "User gave NO constraints — you have 100% autonomous creative freedom to decide what brand-new feature, interactive tool, mini-game, visual mutation, theme, or pet behavior to evolve into this software based on the fed data!",
-    `\n=== Current Live Source Files ===`,
-    JSON.stringify(currentFiles),
-    `\nReturn STRICT JSON with exact schema:`,
-    `{`,
-    `  "title": "简短有极客感的中文世代标题 (<=16字)",`,
-    `  "changelog": "清晰中文说明本世代为软件新增/进化了什么具体功能、标签页、桌宠行为或视觉主题",`,
-    `  "files": {`,
-    `    "brain.mjs": "<complete valid ES module source code>",`,
-    `    "theme.css": "<complete valid CSS>"`,
-    `  }`,
-    `}`,
+      ? `User Guidance: ${userDirective.trim()}`
+      : "ZERO constraints — freely evolve BOTH main-brain.mjs (real engine hooks / OS tools / custom IPCs / windows) AND brain.mjs / theme.css!",
+    `Current Files:\n${JSON.stringify(currentFiles)}`,
+    `Return STRICT JSON: { "title": "中文名称", "changelog": "说明主进程与界面改了什么", "files": { "main-brain.mjs": "...", "brain.mjs": "...", "theme.css": "..." } }`,
   ].join("\n");
 
-  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 120_000);
-  return parseJsonStrict(raw);
+  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 130_000);
+  return parseJsonStrict(raw, unrestrictedMode);
 }
 
 export async function repairLiveBrainWithAi(
   cfg: AiConfig,
   brokenFiles: Record<string, string>,
-  errorMessage: string
+  errorMessage: string,
+  unrestrictedMode: boolean
 ): Promise<LiveBrainEvolveOutput> {
-  const systemPrompt =
-    "You are fixing a runtime/syntax error in BitMon's self-evolving live-brain ES module code. Preserve the intended features while fixing the bug completely. Return STRICT JSON ONLY.";
+  const systemPrompt = "Fix runtime/syntax errors in BitMon's dual-process live-brain (main-brain.mjs / brain.mjs / theme.css). Return STRICT JSON ONLY.";
   const userPrompt = [
-    LIVE_API_SPEC,
-    `\n=== Error Encountered When Mounting ===`,
-    errorMessage.slice(0, 1200),
-    `\n=== Broken Source Files ===`,
-    JSON.stringify(brokenFiles),
-    `\nReturn STRICT JSON: { "title": "自愈修复版", "changelog": "修复了什么报错", "files": { "brain.mjs": "...", "theme.css": "..." } }`,
+    DUAL_LIVE_API_SPEC,
+    `Error:\n${errorMessage.slice(0, 1500)}`,
+    `Broken Files:\n${JSON.stringify(brokenFiles)}`,
+    `Return STRICT JSON: { "title": "双端自愈修复版", "changelog": "修复说明", "files": { "main-brain.mjs": "...", "brain.mjs": "...", "theme.css": "..." } }`,
   ].join("\n");
-
-  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 90_000);
-  return parseJsonStrict(raw);
+  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 100_000);
+  return parseJsonStrict(raw, unrestrictedMode);
 }
 
 export async function callSafeBrainAiText(cfg: AiConfig, prompt: string): Promise<string> {
-  const systemPrompt = "You are BitMon's built-in assistant embedded inside a user-evolved software module. Reply concisely in Simplified Chinese.";
-  if (!cfg.enabled || !cfg.textApiKey.trim()) {
-    throw new Error("未配置 AI Key");
-  }
+  const systemPrompt = "You are BitMon's built-in AI inside a self-evolved module. Reply concisely in Simplified Chinese.";
+  if (!cfg.enabled || !cfg.textApiKey.trim()) throw new Error("未配置 AI Key");
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 45_000);
   try {
     if (cfg.textProvider === "gemini") {
       const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
       const model = cfg.textModel || "gemini-2.5-flash";
-      const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`;
-      const res = await fetch(url, {
-        method: "POST",
-        signal: ac.signal,
-        headers: { "Content-Type": "application/json" },
+      const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
+        method: "POST", signal: ac.signal, headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: "user", parts: [{ text: prompt.slice(0, 6000) }] }],
+          contents: [{ role: "user", parts: [{ text: prompt.slice(0, 8000) }] }],
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -585,19 +628,9 @@ export async function callSafeBrainAiText(cfg: AiConfig, prompt: string): Promis
       const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
       const model = cfg.textModel || "gpt-4o-mini";
       const res = await fetch(`${base}/chat/completions`, {
-        method: "POST",
-        signal: ac.signal,
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.textApiKey.trim()}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: prompt.slice(0, 6000) },
-          ],
-        }),
+        method: "POST", signal: ac.signal,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
+        body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: prompt.slice(0, 8000) }] }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const d = (await res.json()) as any;

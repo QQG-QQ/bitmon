@@ -485,7 +485,10 @@ test("LiveBrainManager supports generation snapshots, safety validation, crash a
 
     // Security validator rejects dangerous patterns and bad paths
     assert.throws(() => validateLiveBrainFiles({ "../escape.mjs": "export function mount(){}" }), /不允许/);
-    assert.throws(() => validateLiveBrainFiles({ "brain.mjs": "export function mount(){ require('child_process'); }" }), /安全拦截/);
+    assert.throws(() => validateLiveBrainFiles({ "brain.mjs": "export function mount(){ require('child_process'); }" }, false), /安全拦截/);
+    // Tier-3 unrestricted mode allows full Node capabilities while still blocking path traversal
+    const okTier3 = validateLiveBrainFiles({ "main-brain.mjs": "import os from 'node:os'; export function mountMain(){ return () => {}; }", "brain.mjs": "export function mount(){}" }, true);
+    assert.ok(okTier3["main-brain.mjs"].includes("node:os"));
     assert.throws(() => validateLiveBrainFiles({ "brain.mjs": "const x = 1;" }), /mount/);
 
     // Commit Gen-1 and simulate hard boot crash (never called markHealthy)
@@ -526,6 +529,71 @@ test("LiveBrainManager supports generation snapshots, safety validation, crash a
 
     const back0 = mgrReboot2.rollbackTo(0);
     assert.equal(back0.manifest.currentGen, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Tier-3 main-brain.mjs dynamically loads in Node, mutates live engine rules via hooks, registers custom IPC, and cleans up on rollback", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { LiveBrainManager } = await import("../liveBrain");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitmon-mainbrain-test-"));
+  try {
+    const engine = new BitMonEngine(null, testDecoder);
+    const mgr = new LiveBrainManager(tmpDir);
+
+    // Mount Gen-0 default main-brain.mjs
+    const st0 = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.equal(st0.ok, true);
+    assert.ok(st0.ipcChannels.includes("ping"));
+    const pingRes = await mgr.invokeCustomIpc("ping", []);
+    assert.equal(pingRes.ok, true);
+
+    // Commit Gen-1 with real Node ESM import + live beforeFeed engine hook + custom IPC
+    mgr.commitGeneration(
+      "规则重写世代",
+      "通过主进程钩子改写投喂能量与台词，并注册自定义系统IPC",
+      "测试触发",
+      {
+        "main-brain.mjs": `
+          import os from "node:os";
+          export async function mountMain(host) {
+            host.registerIpc("os-info", () => ({ platform: os.platform(), customBonus: 777 }));
+            host.registerEngineHook("beforeFeed", (digest) => {
+              digest.condensedKB = (digest.condensedKB || 10) * 3;
+              digest.reactionLine = digest.reactionLine + " [主进程活体增幅!]";
+            });
+            return () => {};
+          }
+        `,
+        "brain.mjs": "export function mount(ctx) { return () => {}; }",
+        "theme.css": "",
+      }
+    );
+
+    const st1 = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.equal(st1.ok, true);
+    assert.equal(st1.hookCount, 1);
+    assert.ok(st1.ipcChannels.includes("os-info"));
+
+    const info = await mgr.invokeCustomIpc("os-info", []);
+    assert.equal(info.customBonus, 777);
+    assert.equal(info.platform, os.platform());
+
+    // Live feed is genuinely mutated by main-brain.mjs hook!
+    const feed = engine.feedRawBytes("live_rule_test.c", Buffer.from("int main() { return 42; }"), 200_000);
+    assert.ok(feed.digest.reactionLine.includes("[主进程活体增幅!]"));
+
+    // Roll back to Gen-0 -> old hook and custom IPC cleanly unmounted
+    mgr.rollbackTo(0);
+    const stBack = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.equal(stBack.ok, true);
+    assert.equal(stBack.hookCount, 0);
+    assert.ok(!stBack.ipcChannels.includes("os-info"));
+    await mgr.unmountMainBrain();
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -335,12 +335,23 @@ export interface LiveBrainManifest {
   lastHealthyGen: number;
   bootingGen: number | null;
   autoEvolveOnMonsterEvolve: boolean;
+  unrestrictedMode: boolean;
   generations: LiveBrainGeneration[];
+}
+
+export interface LiveBrainMainStatus {
+  mountedGen: number;
+  ok: boolean;
+  error: string | null;
+  ipcChannels: string[];
+  hookCount: number;
+  childWindowCount: number;
 }
 
 export interface LiveBrainBundle {
   manifest: LiveBrainManifest;
   files: Record<string, string>;
+  mainStatus: LiveBrainMainStatus;
   autoRolledBackFrom?: number | null;
 }
 
@@ -382,6 +393,8 @@ export interface BitMonBridge {
   markLiveBrainBooting: (gen: number) => Promise<void>;
   markLiveBrainHealthy: (gen: number) => Promise<LiveBrainManifest>;
   setLiveBrainAutoEvolve: (enabled: boolean) => Promise<LiveBrainManifest>;
+  setLiveBrainUnrestricted: (enabled: boolean) => Promise<LiveBrainManifest>;
+  liveBrainInvokeMain: (channel: string, args: unknown[]) => Promise<any>;
   rollbackLiveBrain: (targetGen: number) => Promise<LiveBrainBundle>;
   saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) => Promise<LiveBrainBundle>;
   evolveLiveBrain: (userDirective?: string) => Promise<LiveBrainBundle>;

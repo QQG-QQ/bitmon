@@ -16,7 +16,9 @@ export interface LiveRingAction {
 export type LiveRenderer = (container: HTMLElement, ctx: LiveBrainCtx) => (() => void) | void;
 
 export interface LiveBrainCtx {
+  invokeMain: (channel: string, ...args: any[]) => Promise<any>;
   registerTab: (tab: LiveTabDef) => void;
+  takeoverRoot: (render: LiveRenderer | null) => void;
   registerRingAction: (act: LiveRingAction) => void;
   registerPetOverlay: (render: LiveRenderer) => void;
   registerStageWidget: (render: LiveRenderer) => void;
@@ -43,6 +45,7 @@ export const liveCustomTabs = ref<LiveTabDef[]>([]);
 export const liveRingActions = ref<LiveRingAction[]>([]);
 export const livePetOverlays = ref<LiveRenderer[]>([]);
 export const liveStageWidgets = ref<LiveRenderer[]>([]);
+export const liveRootTakeover = ref<LiveRenderer | null>(null);
 export const liveStageBadge = ref<string>("");
 export const liveRuntimeError = ref<string>("");
 
@@ -55,6 +58,10 @@ const STYLE_TAG_ID = "bitmon-live-brain-style";
 
 export function getActiveLiveCtx(): LiveBrainCtx | null {
   return activeCtx;
+}
+
+export function releaseRootTakeover(): void {
+  liveRootTakeover.value = null;
 }
 
 export function emitLiveBrainEvent(
@@ -74,11 +81,7 @@ export function emitLiveBrainEvent(
 
 export function unmountLiveBrain(): void {
   if (activeCleanup) {
-    try {
-      activeCleanup();
-    } catch {
-      // ignore cleanup error
-    }
+    try { activeCleanup(); } catch { /* ignore */ }
     activeCleanup = null;
   }
   eventMap.clear();
@@ -86,13 +89,10 @@ export function unmountLiveBrain(): void {
   liveRingActions.value = [];
   livePetOverlays.value = [];
   liveStageWidgets.value = [];
+  liveRootTakeover.value = null;
   liveStageBadge.value = "";
   for (const url of activeBlobUrls) {
-    try {
-      URL.revokeObjectURL(url);
-    } catch {
-      // ignore
-    }
+    try { URL.revokeObjectURL(url); } catch { /* ignore */ }
   }
   activeBlobUrls = [];
   const styleEl = document.getElementById(STYLE_TAG_ID);
@@ -111,7 +111,7 @@ function injectThemeCss(css: string): void {
 
 async function importMultiFileBrain(files: Record<string, string>): Promise<any> {
   const urlMap = new Map<string, string>();
-  const jsNames = Object.keys(files).filter((n) => /\.(mjs|js)$/.test(n) && n !== "brain.mjs");
+  const jsNames = Object.keys(files).filter((n) => /\.(mjs|js)$/.test(n) && n !== "brain.mjs" && n !== "main-brain.mjs");
 
   for (const name of jsNames) {
     const blob = new Blob([files[name]], { type: "text/javascript" });
@@ -143,43 +143,46 @@ async function tryMountOnce(bundle: LiveBrainBundle, host: HostBindings): Promis
   injectThemeCss(bundle.files["theme.css"] || "");
 
   const ctx: LiveBrainCtx = {
+    invokeMain: (channel: string, ...args: any[]) => window.bitmonApi.liveBrainInvokeMain(channel, args),
     registerTab(tab) {
       if (!tab || !tab.id || typeof tab.render !== "function") return;
       const cleanId = `live:${String(tab.id).replace(/^live:/, "")}`;
       const existing = liveCustomTabs.value.findIndex((t) => t.id === cleanId);
       const item: LiveTabDef = {
         id: cleanId,
-        label: String(tab.label || "进化功能").slice(0, 18),
+        label: String(tab.label || "进化功能").slice(0, 24),
         render: tab.render,
       };
       if (existing >= 0) {
         const copy = [...liveCustomTabs.value];
         copy[existing] = item;
         liveCustomTabs.value = copy;
-      } else if (liveCustomTabs.value.length < 8) {
+      } else {
         liveCustomTabs.value = [...liveCustomTabs.value, item];
       }
     },
+    takeoverRoot(render) {
+      liveRootTakeover.value = typeof render === "function" ? render : null;
+    },
     registerRingAction(act) {
       if (!act || !act.id || typeof act.onClick !== "function") return;
-      if (liveRingActions.value.length >= 4) return;
       liveRingActions.value = [
         ...liveRingActions.value.filter((a) => a.id !== act.id),
-        { id: String(act.id), label: String(act.label || "扩展").slice(0, 14), onClick: act.onClick },
+        { id: String(act.id), label: String(act.label || "扩展").slice(0, 18), onClick: act.onClick },
       ];
     },
     registerPetOverlay(render) {
-      if (typeof render === "function" && livePetOverlays.value.length < 3) {
+      if (typeof render === "function") {
         livePetOverlays.value = [...livePetOverlays.value, render];
       }
     },
     registerStageWidget(render) {
-      if (typeof render === "function" && liveStageWidgets.value.length < 3) {
+      if (typeof render === "function") {
         liveStageWidgets.value = [...liveStageWidgets.value, render];
       }
     },
     setStageBadge(text) {
-      liveStageBadge.value = String(text || "").slice(0, 32);
+      liveStageBadge.value = String(text || "").slice(0, 48);
     },
     onEvent(name, handler) {
       if (typeof handler !== "function") return () => {};
@@ -189,9 +192,7 @@ async function tryMountOnce(bundle: LiveBrainBundle, host: HostBindings): Promis
         eventMap.set(name, set);
       }
       set.add(handler);
-      return () => {
-        set?.delete(handler);
-      };
+      return () => { set?.delete(handler); };
     },
     getSnapshot: host.getSnapshot,
     speak: host.speak,
@@ -207,23 +208,16 @@ async function tryMountOnce(bundle: LiveBrainBundle, host: HostBindings): Promis
 
   const mod = await importMultiFileBrain(bundle.files);
   const mountFn = typeof mod.mount === "function" ? mod.mount : typeof mod.default === "function" ? mod.default : null;
-  if (!mountFn) {
-    throw new Error("brain.mjs 未导出合法的 mount(ctx) 函数");
-  }
+  if (!mountFn) throw new Error("brain.mjs 未导出合法的 mount(ctx) 函数");
   const cleanup = await mountFn(ctx);
-  if (typeof cleanup === "function") {
-    activeCleanup = cleanup;
-  }
+  if (typeof cleanup === "function") activeCleanup = cleanup;
   await window.bitmonApi.markLiveBrainHealthy(bundle.manifest.currentGen);
 }
 
 export async function mountLiveBrainWithSelfHeal(
   initialBundle: LiveBrainBundle,
   host: HostBindings,
-  opts: {
-    allowAiRepair: boolean;
-    onRepairStatus?: (msg: string) => void;
-  }
+  opts: { allowAiRepair: boolean; onRepairStatus?: (msg: string) => void }
 ): Promise<{
   bundle: LiveBrainBundle;
   ok: boolean;
@@ -237,19 +231,13 @@ export async function mountLiveBrainWithSelfHeal(
   for (let attempt = 0; attempt <= (opts.allowAiRepair ? 3 : 0); attempt++) {
     try {
       await tryMountOnce(bundle, host);
-      return {
-        bundle,
-        ok: true,
-        repaired: attempt > 0,
-        rolledBack: false,
-      };
+      return { bundle, ok: true, repaired: attempt > 0, rolledBack: false };
     } catch (err: any) {
       lastErr = err?.stack || err?.message || String(err);
       liveRuntimeError.value = lastErr;
       unmountLiveBrain();
-
       if (!opts.allowAiRepair || attempt >= 3) break;
-      opts.onRepairStatus?.(`🔧 活体代码加载异常，AI 正在进行第 ${attempt + 1}/3 次自动自愈修复…`);
+      opts.onRepairStatus?.(`🔧 前端活体异常，AI 正在进行第 ${attempt + 1}/3 次双端自愈修复…`);
       try {
         bundle = await window.bitmonApi.repairLiveBrain(bundle.files, lastErr);
       } catch (repErr: any) {
@@ -259,27 +247,14 @@ export async function mountLiveBrainWithSelfHeal(
     }
   }
 
-  // Fallback: auto-rollback to lastHealthyGen so app never bricks!
   const safeGen = initialBundle.manifest.lastHealthyGen ?? 0;
   try {
     const safeBundle = await window.bitmonApi.rollbackLiveBrain(safeGen);
     await tryMountOnce(safeBundle, host);
-    return {
-      bundle: safeBundle,
-      ok: false,
-      repaired: false,
-      rolledBack: true,
-      error: lastErr,
-    };
+    return { bundle: safeBundle, ok: false, repaired: false, rolledBack: true, error: lastErr };
   } catch {
     const gen0 = await window.bitmonApi.rollbackLiveBrain(0);
     await tryMountOnce(gen0, host);
-    return {
-      bundle: gen0,
-      ok: false,
-      repaired: false,
-      rolledBack: true,
-      error: lastErr,
-    };
+    return { bundle: gen0, ok: false, repaired: false, rolledBack: true, error: lastErr };
   }
 }

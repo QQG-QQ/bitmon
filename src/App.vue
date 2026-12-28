@@ -13,6 +13,8 @@ import {
   liveCustomTabs,
   livePetOverlays,
   liveRingActions,
+  liveRootTakeover,
+  releaseRootTakeover,
   liveRuntimeError,
   mountLiveBrainWithSelfHeal,
   unmountLiveBrain,
@@ -198,6 +200,18 @@ async function handleToggleBrainAuto(enabled: boolean) {
   if (brainBundle.value) {
     brainBundle.value = { ...brainBundle.value, manifest: m };
   }
+}
+
+async function handleToggleBrainUnrestricted(enabled: boolean) {
+  const m = await window.bitmonApi.setLiveBrainUnrestricted(enabled);
+  if (brainBundle.value) {
+    brainBundle.value = { ...brainBundle.value, manifest: m };
+  }
+}
+
+function exitRootTakeover() {
+  releaseRootTakeover();
+  activeTab.value = "brain";
 }
 
 async function handleSaveBrainManual(files: Record<string, string>) {
@@ -552,7 +566,11 @@ onBeforeUnmount(() => {
 
     <div v-if="toast" class="toast-bar">{{ toast }}</div>
 
-    <main class="body expanded">
+    <div v-if="liveRootTakeover" class="root-takeover-wrap">
+      <button class="takeover-escape" @click="exitRootTakeover">🧬 退出全接管 / 回滚控制台</button>
+      <LiveMountHost :renderer="liveRootTakeover" :host-key="`root_${brainBundle?.manifest.currentGen ?? 0}`" />
+    </div>
+    <main v-else class="body expanded">
       <PixelStage
         :node="snapshot.currentNode"
         :active="snapshot.active"
@@ -625,6 +643,7 @@ onBeforeUnmount(() => {
             @repair-brain="handleRepairLiveBrain"
             @rollback-brain="handleRollbackLiveBrain"
             @toggle-auto="handleToggleBrainAuto"
+            @toggle-unrestricted="handleToggleBrainUnrestricted"
             @save-manual="handleSaveBrainManual"
           />
           <LiveMountHost
@@ -1010,6 +1029,27 @@ onBeforeUnmount(() => {
   color: #fde68a;
   padding: 4px 10px;
   font-size: 11px;
+}
+
+.root-takeover-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.takeover-escape {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 30;
+  background: rgba(15, 23, 42, 0.9);
+  color: #fde68a;
+  border: 1px solid #f59e0b;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 10px;
+  cursor: pointer;
+  font-family: inherit;
 }
 
 .body {

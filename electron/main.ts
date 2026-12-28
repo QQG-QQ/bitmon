@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import * as electronMod from "electron";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, screen, shell } from "electron";
 import { fetchAvailableModels, testTextConnection } from "./core/ai";
 import { BitMonEngine } from "./core/engine";
@@ -134,9 +135,38 @@ function createWindow(): void {
   }
 }
 
-app.whenReady().then(() => {
+async function mountMainBrainSafe(allowAiRepair: boolean): Promise<void> {
+  let status = await liveBrain.mountMainBrain(engine, electronMod, () => mainWin);
+  if (status.ok) return;
+  const snap = engine.snapshot();
+  if (allowAiRepair && snap.aiConfig.enabled) {
+    for (let i = 0; i < 3; i++) {
+      try {
+        const cur = liveBrain.getBundle();
+        const fixed = await repairLiveBrainWithAi(
+          snap.aiConfig,
+          cur.files,
+          `Main-process mountMain error: ${status.error || "unknown"}`,
+          cur.manifest.unrestrictedMode
+        );
+        liveBrain.commitGeneration(fixed.title, fixed.changelog, `主进程自愈修复(${i + 1}/3)`, fixed.files);
+        status = await liveBrain.mountMainBrain(engine, electronMod, () => mainWin);
+        if (status.ok) return;
+      } catch {
+        break;
+      }
+    }
+  }
+  const safeGen = liveBrain.getBundle().manifest.lastHealthyGen ?? 0;
+  liveBrain.rollbackTo(safeGen);
+  await liveBrain.mountMainBrain(engine, electronMod, () => mainWin);
+}
+
+app.whenReady().then(async () => {
   const dbPath = path.join(app.getPath("userData"), "bitmon-data.json");
   engine = new BitMonEngine(dbPath, decodeBufferToRgba, rasterizeSvgInWindow);
+  liveBrain = new LiveBrainManager(app.getPath("userData"));
+  await mountMainBrainSafe(false);
 
   ipcMain.handle("bitmon:snapshot", () => engine.snapshot());
   ipcMain.handle("bitmon:feed-path", (_ev, filePath: string) => engine.feedFilePath(filePath));
@@ -244,10 +274,20 @@ app.whenReady().then(() => {
   ipcMain.handle("bitmon:brain-mark-booting", (_ev, gen: number) => liveBrain.markBooting(gen));
   ipcMain.handle("bitmon:brain-mark-healthy", (_ev, gen: number) => liveBrain.markHealthy(gen));
   ipcMain.handle("bitmon:brain-set-auto", (_ev, enabled: boolean) => liveBrain.setAutoEvolve(enabled));
-  ipcMain.handle("bitmon:brain-rollback", (_ev, targetGen: number) => liveBrain.rollbackTo(targetGen));
-  ipcMain.handle("bitmon:brain-save-manual", (_ev, title: string, changelog: string, files: Record<string, string>) =>
-    liveBrain.commitGeneration(title, changelog, "手动编辑活体代码", files)
+  ipcMain.handle("bitmon:brain-set-unrestricted", (_ev, enabled: boolean) => liveBrain.setUnrestrictedMode(enabled));
+  ipcMain.handle("bitmon:brain-invoke-main", (_ev, channel: string, args: any[]) =>
+    liveBrain.invokeCustomIpc(channel, args)
   );
+  ipcMain.handle("bitmon:brain-rollback", async (_ev, targetGen: number) => {
+    liveBrain.rollbackTo(targetGen);
+    await mountMainBrainSafe(false);
+    return liveBrain.getBundle();
+  });
+  ipcMain.handle("bitmon:brain-save-manual", async (_ev, title: string, changelog: string, files: Record<string, string>) => {
+    liveBrain.commitGeneration(title, changelog, "手动编辑双端活体代码", files);
+    await mountMainBrainSafe(false);
+    return liveBrain.getBundle();
+  });
   ipcMain.handle("bitmon:brain-evolve", async (_ev, userDirective?: string) => {
     const snap = engine.snapshot();
     const cur = liveBrain.getBundle();
@@ -256,17 +296,23 @@ app.whenReady().then(() => {
       snap,
       cur.files,
       cur.manifest.currentGen,
+      cur.manifest.unrestrictedMode,
       userDirective
     );
     const trigger = userDirective?.trim()
-      ? `灵感引导: ${userDirective.trim().slice(0, 40)}`
+      ? `灵感引导: ${userDirective.trim().slice(0, 48)}`
       : `S${snap.currentNode.stage} ${snap.currentNode.speciesName} 数据自主进化`;
-    return liveBrain.commitGeneration(out.title, out.changelog, trigger, out.files);
+    liveBrain.commitGeneration(out.title, out.changelog, trigger, out.files);
+    await mountMainBrainSafe(true);
+    return liveBrain.getBundle();
   });
   ipcMain.handle("bitmon:brain-repair", async (_ev, brokenFiles: Record<string, string>, errMsg: string) => {
     const snap = engine.snapshot();
-    const out = await repairLiveBrainWithAi(snap.aiConfig, brokenFiles, errMsg);
-    return liveBrain.commitGeneration(out.title, out.changelog, "运行时崩溃 AI 自愈修复", out.files);
+    const cur = liveBrain.getBundle();
+    const out = await repairLiveBrainWithAi(snap.aiConfig, brokenFiles, errMsg, cur.manifest.unrestrictedMode);
+    liveBrain.commitGeneration(out.title, out.changelog, "双端运行时崩溃 AI 自愈修复", out.files);
+    await mountMainBrainSafe(true);
+    return liveBrain.getBundle();
   });
   ipcMain.handle("bitmon:brain-storage-get", (_ev, key: string) => {
     const all = liveBrain.getStorageAll();
@@ -326,4 +372,8 @@ app.whenReady().then(() => {
 
 app.on("window-all-closed", () => {
   app.quit();
+});
+
+app.on("before-quit", () => {
+  if (liveBrain) void liveBrain.unmountMainBrain();
 });
