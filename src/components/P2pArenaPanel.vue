@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref } from "vue";
 import {
   ActiveState,
   AXIS_META,
+  formatDataKB,
   InteractiveBattleState,
   MonsterNode,
   P2pActionPayload,
@@ -304,7 +305,7 @@ function makeCallbacks() {
           try {
             const st = await window.bitmonApi.startP2pHostBattle(guest);
             battleState.value = st;
-            statusText.value = `⚔ 对战开始！对手：【${guest.name}】 (押注数据 ${guest.energy})`;
+            statusText.value = `⚔ 对战开始！对手：【${guest.name}】 (浓缩数据 ${formatDataKB(guest.energy)})`;
             link?.send({
               type: "BATTLE_INIT",
               state: st,
@@ -326,7 +327,7 @@ function makeCallbacks() {
         hostFighter.value = msg.hostFighter;
         guestFighter.value = msg.guestFighter;
         battleState.value = msg.state;
-        statusText.value = `⚔ 对战开始！对手：【${msg.hostFighter.name}】 (押注数据 ${msg.hostFighter.energy})`;
+        statusText.value = `⚔ 对战开始！对手：【${msg.hostFighter.name}】 (浓缩数据 ${formatDataKB(msg.hostFighter.energy)})`;
         scheduleAutoActionIfNeeded();
         return;
       }
@@ -495,7 +496,7 @@ onBeforeUnmount(() => {
     <div class="stake-banner">
       <div class="stake-left">
         <strong>出战: S{{ currentNode.stage }} {{ currentNode.speciesName }}</strong>
-        <span class="stake-pill">⚡ 当前数据 {{ active.energy }}</span>
+        <span class="stake-pill">⚡ 浓缩数据 {{ formatDataKB(active.energy) }}</span>
         <span class="stake-pill">胜 {{ active.p2pWins || 0 }} / 负 {{ active.p2pLosses || 0 }}</span>
       </div>
       <div class="stake-rule">
@@ -655,7 +656,7 @@ onBeforeUnmount(() => {
 
         <div class="vs-mid">
           <div class="vs-label">P2P</div>
-          <div class="stake-mini">对方数据 {{ oppPayload?.energy ?? 0 }}</div>
+          <div class="stake-mini">对方 {{ formatDataKB(oppPayload?.energy ?? 0) }}</div>
           <div v-if="battleState.finished" class="winner-banner">
             胜者: {{ battleState.winnerName }}
           </div>

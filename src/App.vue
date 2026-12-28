@@ -6,7 +6,7 @@ import EvolutionGraph from "./components/EvolutionGraph.vue";
 import ArenaPanel from "./components/ArenaPanel.vue";
 import AiSettings from "./components/AiSettings.vue";
 import AssistantPanel from "./components/AssistantPanel.vue";
-import { AiConfig, AXIS_META, GameSnapshot, getDominantAxis, P2pSettlementResponse, POLARITY_TITLES, STAGE_DATA_LABELS, STAGE_NAMES } from "./types";
+import { AiConfig, AXIS_META, formatDataKB, GameSnapshot, getDominantAxis, P2pSettlementResponse, POLARITY_TITLES, STAGE_NAMES } from "./types";
 
 type WindowMode = "pet" | "ring" | "panel";
 
@@ -113,7 +113,7 @@ function triggerEatFeedback(reaction: string, gain: number, repeated: boolean) {
     eatingPulse.value = true;
     setTimeout(() => (eatingPulse.value = false), 380);
   });
-  energyPopup.value = `+${gain} DATA`;
+  energyPopup.value = `+${formatDataKB(gain)}`;
   setTimeout(() => (energyPopup.value = ""), 920);
 }
 
@@ -332,7 +332,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="ring-meta-row">
         <span>🍖 饱食 {{ snapshot.active.satiety ?? 80 }}%</span>
-        <span>⚡ {{ snapshot.currentNode.stage >= 5 ? `无限 +${snapshot.active.energy}` : `${snapshot.active.energy}/${snapshot.active.energyRequired} (${STAGE_DATA_LABELS[snapshot.currentNode.stage]})` }}</span>
+        <span>⚡ {{ snapshot.currentNode.stage >= 5 ? `无限 ${formatDataKB(snapshot.active.energy)}` : `${formatDataKB(snapshot.active.energy)}/${formatDataKB(snapshot.active.energyRequired)}` }}</span>
       </div>
       <div class="ring-bar">
         <div

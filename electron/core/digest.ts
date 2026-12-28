@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { dominantAxis, Ecology, FileDigest, normalizeEcology } from "./types";
 
-const SAMPLE_HALF_LIMIT = 65_536;
+const SAMPLE_SLICE = 8_192;
 const ONE_YEAR_MS = 365 * 24 * 3600 * 1000;
 
 export function digestFilePath(filePath: string): FileDigest {
@@ -20,16 +20,20 @@ export function digestFilePath(filePath: string): FileDigest {
   }
 
   let sample: Buffer;
-  if (sizeBytes <= SAMPLE_HALF_LIMIT * 2) {
+  if (sizeBytes <= SAMPLE_SLICE * 3) {
     sample = fs.readFileSync(filePath);
   } else {
     const fd = fs.openSync(filePath, "r");
     try {
-      const head = Buffer.alloc(SAMPLE_HALF_LIMIT);
-      const tail = Buffer.alloc(SAMPLE_HALF_LIMIT);
-      fs.readSync(fd, head, 0, SAMPLE_HALF_LIMIT, 0);
-      fs.readSync(fd, tail, 0, SAMPLE_HALF_LIMIT, Math.max(0, sizeBytes - SAMPLE_HALF_LIMIT));
-      sample = Buffer.concat([head, tail]);
+      const head = Buffer.alloc(SAMPLE_SLICE);
+      const mid = Buffer.alloc(SAMPLE_SLICE);
+      const tail = Buffer.alloc(SAMPLE_SLICE);
+      const midPos = Math.max(0, Math.floor(sizeBytes / 2) - Math.floor(SAMPLE_SLICE / 2));
+      const tailPos = Math.max(0, sizeBytes - SAMPLE_SLICE);
+      const r1 = fs.readSync(fd, head, 0, SAMPLE_SLICE, 0);
+      const r2 = fs.readSync(fd, mid, 0, SAMPLE_SLICE, midPos);
+      const r3 = fs.readSync(fd, tail, 0, SAMPLE_SLICE, tailPos);
+      sample = Buffer.concat([head.subarray(0, r1), mid.subarray(0, r2), tail.subarray(0, r3)]);
     } finally {
       fs.closeSync(fd);
     }
@@ -99,6 +103,8 @@ export function digestRawBytes(
     .digest("hex");
 
   const subFlavors = detectSubFlavors(ext, textOpt, entropy, errorHits);
+  const purity = calcDataPurity(sample, entropy, complexity);
+  const condensedKB = calcCondensedKB(totalSize, purity, subFlavors, textOpt !== null);
   const dom = dominantAxis(ecology);
   const reactionLine = buildReaction(dom, ext, entropy, complexity, isRelic, errorHits, subFlavors);
 
@@ -118,6 +124,8 @@ export function digestRawBytes(
     },
     fileHash: hashHex.slice(0, 24),
     subFlavors,
+    purity,
+    condensedKB,
     reactionLine,
   };
 }
@@ -152,6 +160,8 @@ function buildPrivacyShieldedDigest(fileName: string, sizeBytes: number, mtimeMs
     },
     fileHash: hashHex.slice(0, 24),
     subFlavors: ["CRYPTO_ARC"],
+    purity: 0.75,
+    condensedKB: Math.max(4, Math.min(256, Math.round((sizeBytes / 1024) * 0.75))),
     reactionLine: "检测到高敏封印文件！已自动跳过正文，仅啃食外层加密晶壳。",
   };
 }
@@ -379,8 +389,8 @@ const IGNORED_DIRS = new Set([
 
 export function collectDirectoryFiles(
   dirPath: string,
-  maxDepth = 4,
-  maxFiles = 32
+  maxDepth = 6,
+  maxFiles = 2000
 ): string[] {
   const out: string[] = [];
   const walk = (cur: string, depth: number) => {
@@ -405,4 +415,61 @@ export function collectDirectoryFiles(
   };
   walk(dirPath, 0);
   return out;
+}
+
+export function calcDataPurity(sample: Buffer, entropy: number, complexity: number): number {
+  const len = sample.length;
+  if (len <= 0) return 0.05;
+  const counts = new Uint32Array(256);
+  for (let i = 0; i < len; i++) counts[sample[i]]++;
+  let maxCnt = 0;
+  let unique = 0;
+  for (let i = 0; i < 256; i++) {
+    if (counts[i] > 0) {
+      unique++;
+      if (counts[i] > maxCnt) maxCnt = counts[i];
+    }
+  }
+  const zeroRatio = counts[0] / len;
+  const maxRatio = maxCnt / len;
+  if (unique <= 4 || maxRatio > 0.92 || zeroRatio > 0.85) {
+    return +Math.max(0.05, Math.min(0.12, (1 - maxRatio) * 0.8 + 0.05)).toFixed(3);
+  }
+  const diversity = Math.min(1, unique / 72);
+  const entScore = Math.min(1, entropy / 7.2);
+  const nonRep = Math.max(0.1, 1 - maxRatio * 0.75);
+  const raw = 0.25 + entScore * 0.32 + diversity * 0.23 + complexity * 0.20;
+  return +Math.max(0.18, Math.min(1.0, raw * nonRep)).toFixed(3);
+}
+
+export function calcCondensedKB(
+  sizeBytes: number,
+  purity: number,
+  subFlavors: string[],
+  isText: boolean
+): number {
+  const primary = subFlavors[0] || "";
+  const multMap: Record<string, number> = {
+    KERNEL: 8,
+    HARDWARE: 8,
+    SCRIPT: 8,
+    WEB_UI: 7,
+    CONFIG_OPS: 7,
+    LORE_DOC: 4,
+    DATABASE: 4,
+    CRASH_LOG: 4,
+    NETWORK: 4,
+    AI_DATA: 2,
+    MODEL_3D: 2,
+    GRAPHICS: 2,
+    RETRO_FONT: 3,
+    AUDIO: 1,
+    VIDEO: 1,
+    CRYPTO_ARC: 1,
+  };
+  const mult = multMap[primary] ?? (isText ? 4 : 1);
+  const rawKB = Math.max(0, sizeBytes) / 1024;
+  const condensed = Math.round(rawKB * purity * mult);
+  if (purity <= 0.15) return Math.max(0, condensed);
+  return Math.max(1, condensed);
 }

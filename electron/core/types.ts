@@ -39,6 +39,8 @@ export interface FileDigest {
   metrics: StaticMetrics;
   fileHash: string;
   subFlavors: string[];
+  purity?: number;
+  condensedKB?: number;
   reactionLine: string;
 }
 
@@ -93,6 +95,26 @@ export interface Skill {
   budgetCost: number;
 }
 
+export type DataOrganEffect =
+  | "SHIELD_THORNS_BOOST"
+  | "ENTROPY_SKILL_BOOST"
+  | "SPD_BLIND_BOOST"
+  | "OPENING_PURITY_SHIELD"
+  | "DEBUFF_AMP"
+  | "HEAL_CLEANSE_BOOST"
+  | "ATK_PIERCE_BOOST"
+  | "SPECIALIST_OVERDRIVE";
+
+export interface DataOrgan {
+  id: string;
+  name: string;
+  flavor: string;
+  axis: EcologyAxis;
+  effect: DataOrganEffect;
+  summary: string;
+  condensedKB: number;
+}
+
 export interface LegacyTrait {
   label: string;
   axis: EcologyAxis;
@@ -119,6 +141,11 @@ export interface MonsterNode {
   polarityMode?: EcologyAxis | null;
   megaTotals?: Record<EcologyAxis, number>;
   megaFeedCount?: number;
+  dataOrgans?: DataOrgan[];
+  evolvePurity?: number;
+  evolveOverCondense?: number;
+  evolveRawBytes?: number;
+  evolveCondensedKB?: number;
   createdAt: string;
 }
 
@@ -181,6 +208,10 @@ export interface ActiveState {
   battleDebuff?: BattleDebuff | null;
   p2pWins?: number;
   p2pLosses?: number;
+  rawBytesInStage?: number;
+  condensedByAxis?: Record<EcologyAxis, number>;
+  condensedByFlavor?: Record<string, number>;
+  avgPurityInStage?: number;
 }
 
 export interface AiConfig {
@@ -242,6 +273,7 @@ export interface BattleFighter {
   stats: Stats;
   skills: Skill[];
   openingDebuff?: boolean;
+  organs?: DataOrganEffect[];
 }
 
 export interface BattleTurnLog {

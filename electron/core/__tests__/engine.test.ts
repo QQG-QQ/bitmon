@@ -55,7 +55,7 @@ test("full feed -> evolve -> unique stage names -> devolve -> mega polarity mode
     while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && idx < 200) {
       idx++;
       const payload = Buffer.from(`${contentPrefix}_${prefix}_${idx}_${"x".repeat(idx * 3)}`);
-      engine.feedRawBytes(`${prefix}_${idx}.${ext}`, payload, 200_000 + idx * 97);
+      engine.feedRawBytes(`${prefix}_${idx}.${ext}`, payload, 200_000_000 + idx * 97);
     }
   };
 
@@ -89,7 +89,7 @@ test("full feed -> evolve -> unique stage names -> devolve -> mega polarity mode
   const hpBefore = ev5.newNode.stats.hp;
   let modeChanged = false;
   for (let i = 0; i < 40; i++) {
-    const res = engine.feedRawBytes(`mega_sys_${i}.c`, Buffer.from(`int reg_${i} = ${i}; gpio_write(${i});`), 500_000 + i * 13);
+    const res = engine.feedRawBytes(`mega_sys_${i}.c`, Buffer.from(`int reg_${i} = ${i}; gpio_write(${i});`), 50_000_000 + i * 13);
     if (res.snapshot.currentNode.polarityMode === "SYS") {
       modeChanged = true;
       break;
@@ -180,7 +180,7 @@ test("rare bloodline never downgrades back to normal on subsequent evolution", a
     let i = 0;
     while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && i < 120) {
       i++;
-      engine.feedRawBytes(`${tag}_${i}.rs`, Buffer.from(`fn ${tag}_${i}() { let x = ${i}; }`), 300_000 + i * 7);
+      engine.feedRawBytes(`${tag}_${i}.rs`, Buffer.from(`fn ${tag}_${i}() { let x = ${i}; }`), 8_000_000 + i * 1024);
     }
   };
   feedReady("r0");
@@ -255,7 +255,7 @@ test("egg starts with 0 skills, learns 1 per evolution, supports 4-slot loadout 
     let i = 0;
     while (engine.snapshot().active.energy < engine.snapshot().active.energyRequired && i < 120) {
       i++;
-      engine.feedRawBytes(`${tag}_${i}.ts`, Buffer.from(`export const v_${tag}_${i} = ${i};`), 400_000 + i * 11);
+      engine.feedRawBytes(`${tag}_${i}.ts`, Buffer.from(`export const v_${tag}_${i} = ${i};`), 8_000_000 + i * 1024);
     }
   };
 
@@ -321,7 +321,7 @@ test("P2P battle enforces non-zero energy, settles <=50% loot, never devolves, a
     let i = 0;
     while (eng.snapshot().active.energy < eng.snapshot().active.energyRequired && i < 120) {
       i++;
-      eng.feedRawBytes(`${tag}_${i}.c`, Buffer.from(`int ${tag}_${i} = ${i};`), 450_000 + i * 13);
+      eng.feedRawBytes(`${tag}_${i}.c`, Buffer.from(`int ${tag}_${i} = ${i};`), 8_000_000 + i * 1024);
     }
   };
 
@@ -409,4 +409,63 @@ test("P2P battle enforces non-zero energy, settles <=50% loot, never devolves, a
   });
   assert.ok(floorLoss.snapshot.active.energy >= 0);
   assert.equal(floorLoss.snapshot.currentNode.stage, stageBeforeLoss);
+});
+
+test("condensed data purity, weighted genetics, 200% over-condensation, data organs, and 4-stat combat synergy", async () => {
+  const { digestRawBytes } = await import("../digest");
+  const { simulateBattle } = await import("../skills");
+
+  // 1. Zero-filled fake file must get ultra-low purity vs real code
+  const fakeZeros = Buffer.alloc(16_384, 0);
+  const dFake = digestRawBytes("fake_huge.bin", fakeZeros, 10 * 1024 * 1024);
+  assert.ok((dFake.purity ?? 1) <= 0.12);
+
+  const realCode = Buffer.from(
+    "export function kernelDispatch(ptr: number, mask: number) { const acc = (ptr ^ mask) + 0x7f; return acc > 10 ? acc * 3 : acc + 1; }\n".repeat(40)
+  );
+  const dReal = digestRawBytes("kernel_core.c", realCode, 1024 * 1024);
+  assert.ok((dReal.purity ?? 0) >= 0.45);
+  assert.ok((dReal.condensedKB ?? 0) > (dFake.condensedKB ?? 0));
+
+  // 2. Weight-accurate ecology: 1 MB C code must overwhelm a tiny 1 KB PNG
+  const eng = new BitMonEngine(null, testDecoder) as any;
+  eng.feedRawBytes("big_kernel.c", realCode, 1024 * 1024);
+  eng.feedRawBytes("tiny_icon.png", Buffer.from("PNG_TINY_ICON_SAMPLE_BYTES_12345"), 1024);
+  const eco = eng.snapshot().active.pendingEcology;
+  assert.ok(eco.sys > eco.med * 4);
+
+  // 3. Over-condensation up to 200% + Data Organs manifested on evolution
+  eng.feedRawBytes("more_kernel.c", Buffer.from(realCode.toString() + "// extra2"), 2 * 1024 * 1024);
+  const preEv = eng.snapshot();
+  assert.ok(preEv.active.energy > preEv.active.energyRequired);
+  assert.equal(preEv.active.energy, preEv.active.energyRequired * 2);
+
+  const ev = await eng.triggerEvolution();
+  assert.ok((ev.newNode.evolveOverCondense ?? 1) >= 1.9);
+  assert.ok((ev.newNode.dataOrgans || []).length >= 1);
+
+  // 4. Data Organ (OPENING_PURITY_SHIELD) + DEF->SHIELD & HP->HEAL active in combat
+  const left = {
+    id: "org_l", name: "晶壁圣盾兽", stage: 3, axis: "SYS" as const, entropy: 6.2, spriteB64: "",
+    stats: { hp: 220, atk: 20, def: 40, spd: 25 },
+    organs: ["OPENING_PURITY_SHIELD" as const, "SHIELD_THORNS_BOOST" as const, "HEAL_CLEANSE_BOOST" as const],
+    skills: [
+      {
+        id: "sk_sh", name: "钢骨壁垒", description: "", axis: "SYS" as const,
+        trigger: "ON_ATTACK" as const, cooldown: 2,
+        effects: [{ kind: "SHIELD" as const, value: 10 }, { kind: "HEAL" as const, value: 10 }],
+        modifiers: [], budgetCost: 18,
+      },
+    ],
+  };
+  const right = {
+    id: "org_r", name: "靶机", stage: 3, axis: "SCR" as const, entropy: 5.0, spriteB64: "",
+    stats: { hp: 180, atk: 18, def: 12, spd: 12 },
+    skills: [],
+  };
+  const res = simulateBattle(left, right);
+  const firstLeft = res.turns.find((t) => t.actorSide === "left" && t.actionName === "钢骨壁垒");
+  assert.ok(firstLeft);
+  // Base shield 10 + DEF*0.45(18) = 28, * 1.18 = 33, plus opening shield 31 -> total shield > 50!
+  assert.ok(firstLeft.leftShield >= 50);
 });

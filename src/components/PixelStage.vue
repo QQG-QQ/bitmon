@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ActiveState, AXIS_META, getDominantAxis, MonsterNode, POLARITY_TITLES, STAGE_DATA_LABELS, STAGE_NAMES } from "../types";
+import { ActiveState, AXIS_META, formatDataKB, getDominantAxis, MonsterNode, POLARITY_TITLES, STAGE_NAMES } from "../types";
 
 const props = defineProps<{
   node: MonsterNode;
@@ -19,9 +19,11 @@ const emit = defineEmits<{
 const domAxis = computed(() => getDominantAxis(props.node.ecology));
 const pendingAxis = computed(() => getDominantAxis(props.active.pendingEcology));
 const axisInfo = computed(() => AXIS_META[domAxis.value]);
-const energyPct = computed(() =>
-  Math.min(100, Math.round((props.active.energy / Math.max(1, props.active.energyRequired)) * 100))
+const rawEnergyPct = computed(() =>
+  Math.min(200, Math.round((props.active.energy / Math.max(1, props.active.energyRequired)) * 100))
 );
+const energyPct = computed(() => Math.min(100, rawEnergyPct.value));
+const isOverCondensed = computed(() => props.node.stage < 5 && rawEnergyPct.value > 100);
 const canEvolve = computed(
   () => props.node.stage < 5 && props.active.energy >= props.active.energyRequired && !props.evolving
 );
@@ -95,16 +97,18 @@ const canEvolve = computed(
       </div>
       <div class="energy-meta">
         <span>
-          {{ node.stage >= 5 ? `∞ 究极成长 +${active.energy}` : `⚡ 数据 ${active.energy}/${active.energyRequired} (${STAGE_DATA_LABELS[node.stage]})` }}
+          {{ node.stage >= 5 ? `∞ 究极浓缩 ${formatDataKB(active.energy)}` : `⚡ 浓缩 ${formatDataKB(active.energy)} / ${formatDataKB(active.energyRequired)}` }}
         </span>
-        <span>{{ node.stage >= 5 ? "无限突破" : `${energyPct}%` }}</span>
+        <span :style="{ color: isOverCondensed ? '#facc15' : undefined, fontWeight: isOverCondensed ? 700 : 400 }">
+          {{ node.stage >= 5 ? "无限突破" : isOverCondensed ? `✨ 过饱和 ${rawEnergyPct}%` : `${energyPct}%` }}
+        </span>
       </div>
       <div class="pixel-progress">
         <div
           class="pixel-progress-fill"
           :style="{
             width: `${node.stage >= 5 ? 100 : energyPct}%`,
-            background: canEvolve ? '#4ade80' : AXIS_META[pendingAxis].color,
+            background: isOverCondensed ? '#facc15' : canEvolve ? '#4ade80' : AXIS_META[pendingAxis].color,
           }"
         ></div>
       </div>
@@ -123,7 +127,7 @@ const canEvolve = computed(
         :disabled="!canEvolve"
         @click="emit('evolve')"
       >
-        {{ evolving ? "重组中..." : node.stage >= 5 ? "∞ 究极体无限成长（继续拖文件突破）" : canEvolve ? "★ 触发进化" : "拖入任意文件 / 文件夹充能" }}
+        {{ evolving ? "重组中..." : node.stage >= 5 ? "∞ 究极体无限浓缩（继续拖目录突破）" : isOverCondensed ? `★ 超量进化 (${rawEnergyPct}% 永久强化)` : canEvolve ? "★ 触发进化（可继续喂至200%过饱和）" : "拖入文件 / 整个目录浓缩充能" }}
       </button>
     </div>
   </div>

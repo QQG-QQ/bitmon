@@ -26,6 +26,8 @@ import {
   BattleResult,
   BattleDebuff,
   BattleDebuffKind,
+  DataOrgan,
+  DataOrganEffect,
   InteractiveBattleState,
   P2pActionPayload,
   P2pFighterPayload,
@@ -187,7 +189,7 @@ export class BitMonEngine {
 
   private feedDirectoryPath(dirPath: string): FeedResponse {
     const dirName = path.basename(dirPath) || "dir";
-    const files = collectDirectoryFiles(dirPath, 4, 32);
+    const files = collectDirectoryFiles(dirPath, 6, 2000);
     if (files.length === 0) {
       throw new Error("这个文件夹里没有可吞噬的文件");
     }
@@ -224,30 +226,36 @@ export class BitMonEngine {
     let maxAge = 0;
     let anyRelic = false;
     let anyShield = false;
-    let rawGainSum = 0;
+    let condensedSum = 0;
+    let purityWeightSum = 0;
     const extCounts: Record<string, number> = {};
 
     for (const d of freshDigests) {
       this.markConsumed(d.fileHash);
-      mergedEco.sys += d.ecology.sys;
-      mergedEco.scr += d.ecology.scr;
-      mergedEco.doc += d.ecology.doc;
-      mergedEco.med += d.ecology.med;
-      mergedEco.ent += d.ecology.ent;
-      mergedEco.glt += d.ecology.glt;
+      const kb = d.condensedKB ?? Math.max(1, Math.round(d.sizeBytes / 1024));
+      const w = Math.max(1, kb);
+      const pur = d.purity ?? 0.65;
+      mergedEco.sys += d.ecology.sys * w;
+      mergedEco.scr += d.ecology.scr * w;
+      mergedEco.doc += d.ecology.doc * w;
+      mergedEco.med += d.ecology.med * w;
+      mergedEco.ent += d.ecology.ent * w;
+      mergedEco.glt += d.ecology.glt * w;
       totalSize += d.sizeBytes;
-      entropySum += d.metrics.entropy;
-      compSum += d.metrics.complexity;
+      entropySum += d.metrics.entropy * w;
+      compSum += d.metrics.complexity * w;
+      purityWeightSum += pur * w;
       maxAge = Math.max(maxAge, d.metrics.ageScore);
       anyRelic = anyRelic || d.metrics.isRelic;
       anyShield = anyShield || d.privacyShielded;
-      rawGainSum += Math.max(8, Math.min(24, 6 + 3 * Math.log10(d.sizeBytes + 10)));
+      condensedSum += kb;
       extCounts[d.ext] = (extCounts[d.ext] || 0) + 1;
       active.pendingDiet[d.ext] = (active.pendingDiet[d.ext] || 0) + 1;
       if (!active.pendingFlavors) active.pendingFlavors = {};
       for (const fl of d.subFlavors || []) {
         active.pendingFlavors[fl] = (active.pendingFlavors[fl] || 0) + 1;
       }
+      addCondensedToPool(active, d.ecology, kb, d.sizeBytes, pur, d.subFlavors || []);
       active.pendingMetrics.salt = mixSalt(active.pendingMetrics.salt, d.metrics.salt);
       for (const kw of d.metrics.safeKeywords) {
         if (!active.pendingKeywords.includes(kw) && active.pendingKeywords.length < 12) {
@@ -256,14 +264,16 @@ export class BitMonEngine {
       }
     }
 
+    const totalWeight = Math.max(1, condensedSum);
     mergedEco = normalizeEcology(mergedEco);
-    const avgEntropy = entropySum / freshDigests.length;
-    const avgComp = compSum / freshDigests.length;
-    const dirAlpha = Math.min(0.68, alpha + 0.14);
+    const avgEntropy = entropySum / totalWeight;
+    const avgComp = compSum / totalWeight;
+    const batchPurity = purityWeightSum / totalWeight;
 
-    active.pendingEcology = blendEcology(active.pendingEcology, mergedEco, dirAlpha);
-    active.pendingMetrics.entropy = active.pendingMetrics.entropy * (1 - dirAlpha) + avgEntropy * dirAlpha;
-    active.pendingMetrics.complexity = active.pendingMetrics.complexity * (1 - dirAlpha) + avgComp * dirAlpha;
+    active.pendingEcology = computeWeightedPendingEcology(current.ecology, active.condensedByAxis);
+    const metricAlpha = Math.min(0.75, Math.max(0.2, condensedSum / Math.max(1, active.energy + condensedSum)));
+    active.pendingMetrics.entropy = active.pendingMetrics.entropy * (1 - metricAlpha) + avgEntropy * metricAlpha;
+    active.pendingMetrics.complexity = active.pendingMetrics.complexity * (1 - metricAlpha) + avgComp * metricAlpha;
     active.pendingMetrics.ageScore = Math.max(active.pendingMetrics.ageScore, maxAge);
     active.pendingMetrics.isRelic = active.pendingMetrics.isRelic || anyRelic;
     active.pendingMetrics.safeKeywords = [...active.pendingKeywords];
@@ -271,8 +281,8 @@ export class BitMonEngine {
     active.maxFileSizeInStage = Math.max(active.maxFileSizeInStage || 0, totalSize);
 
     const curDebuff = this.syncBattleDebuff();
-    let energyGain = Math.min(80, Math.round(rawGainSum));
-    if (curDebuff?.kind === "OVERHEAT_FATIGUE") {
+    let energyGain = Math.max(0, Math.round(condensedSum));
+    if (curDebuff?.kind === "OVERHEAT_FATIGUE" && energyGain > 0) {
       energyGain = Math.max(1, Math.round(energyGain * 0.8));
     }
     let cureTag = "";
@@ -283,14 +293,14 @@ export class BitMonEngine {
         cureTag = " 🩺 战败异常已修复痊愈！";
       }
     }
-    active.satiety = Math.min(100, (active.satiety ?? 80) + Math.min(38, 14 + freshDigests.length * 3));
+    active.satiety = Math.min(100, (active.satiety ?? 80) + Math.min(45, 16 + Math.round(Math.log2(freshDigests.length + 1) * 5)));
     active.lastManualFeedAt = new Date().toISOString();
     let megaNote = "";
     if (current.stage >= 5) {
       active.energy = active.energy + energyGain;
       megaNote = this.applyMegaUnlimitedGrowth(current, mergedEco, energyGain);
     } else {
-      active.energy = Math.min(active.energyRequired, active.energy + energyGain);
+      active.energy = Math.min(active.energyRequired * 2, active.energy + energyGain);
     }
 
     const topExts = Object.entries(extCounts)
@@ -315,7 +325,7 @@ export class BitMonEngine {
       }
     }
     const learnTag = learnedSkill ? ` 💡顿悟新技能【${learnedSkill.name}】！` : "";
-    const reactionLine = `一口吞下目录【${dirName}】内 ${freshDigests.length} 个新文件${skipNote}！满满 ${topExts} 营养！${megaNote}${learnTag}${cureTag}`;
+    const reactionLine = `提纯目录【${dirName}】内 ${freshDigests.length} 个文件${skipNote}，浓缩 ${formatKB(energyGain)}（纯度 ${Math.round(batchPurity * 100)}% · ${topExts}）！${megaNote}${learnTag}${cureTag}`;
 
     const summaryDigest: FileDigest = {
       ext: "dir",
@@ -372,9 +382,12 @@ export class BitMonEngine {
 
     const active = this.db.active;
     const current = this.findNode(active.currentNodeId);
-    const baseGain = Math.max(12, Math.min(40, 10 + 5 * Math.log10(digest.sizeBytes + 10)));
-    let energyGain = Math.round(isAutoForage ? baseGain * 0.6 : baseGain);
-    const satGain = isAutoForage ? 18 : Math.min(34, Math.round(16 + baseGain * 0.45));
+    const purity = digest.purity ?? 0.65;
+    const rawCondensed = digest.condensedKB ?? Math.max(1, Math.round(digest.sizeBytes / 1024));
+    let energyGain = isAutoForage
+      ? (purity <= 0.15 ? Math.round(rawCondensed * 0.65) : Math.max(1, Math.round(rawCondensed * 0.65)))
+      : rawCondensed;
+    const satGain = isAutoForage ? 18 : Math.min(36, Math.round(14 + Math.log2(energyGain + 2) * 3));
 
     active.satiety = Math.min(100, (active.satiety ?? 80) + satGain);
     if (isAutoForage) {
@@ -383,12 +396,14 @@ export class BitMonEngine {
       active.lastManualFeedAt = new Date().toISOString();
     }
 
-    const alpha = [0.55, 0.4, 0.32, 0.25, 0.2, 0.2][Math.min(5, current.stage)];
-    active.pendingEcology = blendEcology(active.pendingEcology, digest.ecology, alpha);
+    const prevTotalKB = Math.max(0, active.energy);
+    addCondensedToPool(active, digest.ecology, energyGain, digest.sizeBytes, purity, digest.subFlavors || []);
+    active.pendingEcology = computeWeightedPendingEcology(current.ecology, active.condensedByAxis);
+    const weightAlpha = Math.min(0.85, Math.max(0.08, energyGain / Math.max(1, prevTotalKB + energyGain)));
     active.pendingMetrics.entropy =
-      active.pendingMetrics.entropy * (1 - alpha) + digest.metrics.entropy * alpha;
+      active.pendingMetrics.entropy * (1 - weightAlpha) + digest.metrics.entropy * weightAlpha;
     active.pendingMetrics.complexity =
-      active.pendingMetrics.complexity * (1 - alpha) + digest.metrics.complexity * alpha;
+      active.pendingMetrics.complexity * (1 - weightAlpha) + digest.metrics.complexity * weightAlpha;
     active.pendingMetrics.ageScore = Math.max(active.pendingMetrics.ageScore, digest.metrics.ageScore);
     active.pendingMetrics.isRelic = active.pendingMetrics.isRelic || digest.metrics.isRelic;
     active.pendingMetrics.salt = mixSalt(active.pendingMetrics.salt, digest.metrics.salt);
@@ -408,7 +423,7 @@ export class BitMonEngine {
     active.maxFileSizeInStage = Math.max(active.maxFileSizeInStage || 0, digest.sizeBytes);
 
     const curDebuff = this.syncBattleDebuff();
-    if (curDebuff?.kind === "OVERHEAT_FATIGUE") {
+    if (curDebuff?.kind === "OVERHEAT_FATIGUE" && energyGain > 0) {
       energyGain = Math.max(1, Math.round(energyGain * 0.8));
     }
     let cureTag = "";
@@ -424,7 +439,10 @@ export class BitMonEngine {
       active.energy = active.energy + energyGain;
       megaNote = this.applyMegaUnlimitedGrowth(current, digest.ecology, energyGain);
     } else {
-      active.energy = Math.min(active.energyRequired, active.energy + energyGain);
+      active.energy = Math.min(active.energyRequired * 2, active.energy + energyGain);
+    }
+    if (purity <= 0.15) {
+      digest.reactionLine = `⚠️ 检测到极低纯度/重复填充数据（纯度 ${Math.round(purity * 100)}%），仅提纯出 ${formatKB(energyGain)}！`;
     }
     let learnedSkill = null;
     if (current.stage >= 1) {
@@ -498,8 +516,24 @@ export class BitMonEngine {
       lineageMarks: nextLineageMarks,
     };
     const legacyTraits = current.legacyTraits.map((t) => ({ ...t }));
-    const stats = computeStats(nextStage, ecology, metrics, outcome, rareBadges);
-    const powerBudget = Math.round(stagePowerBudget(nextStage) * outcomeBudgetMultiplier(outcome, rareBadges));
+    const overRatio = Math.min(2.0, Math.max(1.0, active.energy / Math.max(1, active.energyRequired)));
+    const avgPurity = Math.max(0.05, Math.min(1.0, active.avgPurityInStage ?? 0.65));
+    const overMult = 1 + (overRatio - 1) * 0.25;
+    const purityMult = 0.90 + avgPurity * 0.25;
+    const distillMult = Math.max(0.85, Math.min(1.42, overMult * purityMult));
+    const baseStats = computeStats(nextStage, ecology, metrics, outcome, rareBadges);
+    const stats: Stats = {
+      hp: Math.round(baseStats.hp * distillMult),
+      atk: Math.round(baseStats.atk * distillMult),
+      def: Math.round(baseStats.def * distillMult),
+      spd: Math.round(baseStats.spd * distillMult),
+    };
+    const powerBudget = Math.round(stagePowerBudget(nextStage) * outcomeBudgetMultiplier(outcome, rareBadges) * distillMult);
+    const dataOrgans = condenseDataOrgans(active, ecology, avgPurity);
+    const rawBytesFed = active.rawBytesInStage || 0;
+    const condensedFedKB = active.energy;
+    mutation.distillSummary = `distilled ${formatKB(condensedFedKB)} from ${formatKB(Math.round(rawBytesFed / 1024))} raw data, purity ${Math.round(avgPurity * 100)}%, over-condensation ${Math.round(overRatio * 100)}%`;
+    mutation.organHints = dataOrgans.map((o) => `${o.name}(${o.flavor}): ${o.summary}`);
     const cfg = this.db.aiConfig;
 
     let notice: string | null = null;
@@ -584,6 +618,11 @@ export class BitMonEngine {
       genMode,
       evolutionOutcome: outcome,
       rareBadges,
+      dataOrgans,
+      evolvePurity: +avgPurity.toFixed(3),
+      evolveOverCondense: +overRatio.toFixed(2),
+      evolveRawBytes: rawBytesFed,
+      evolveCondensedKB: condensedFedKB,
       createdAt: new Date().toISOString(),
     };
 
@@ -617,6 +656,13 @@ export class BitMonEngine {
       lastAutoForageAt: this.db?.active?.lastAutoForageAt ?? new Date(0).toISOString(),
       careMistakesInStage: 0,
       autoForageEnabled: this.db?.active?.autoForageEnabled ?? true,
+      battleDebuff: this.db?.active?.battleDebuff ?? null,
+      p2pWins: this.db?.active?.p2pWins ?? 0,
+      p2pLosses: this.db?.active?.p2pLosses ?? 0,
+      rawBytesInStage: 0,
+      condensedByAxis: emptyAxisTotals(),
+      condensedByFlavor: {},
+      avgPurityInStage: 0.65,
     };
 
     this.persist();
@@ -770,29 +816,30 @@ export class BitMonEngine {
 
   private applyMegaUnlimitedGrowth(node: MonsterNode, eco: Ecology, energyGain: number): string {
     if (!node.megaTotals) {
+      const seedKB = Math.max(1024, Math.min(65536, Math.round((node.evolveCondensedKB || 4096) * 0.15)));
       node.megaTotals = {
-        SYS: Math.round(node.ecology.sys * 300),
-        SCR: Math.round(node.ecology.scr * 300),
-        DOC: Math.round(node.ecology.doc * 300),
-        MED: Math.round(node.ecology.med * 300),
-        ENT: Math.round(node.ecology.ent * 300),
-        GLT: Math.round(node.ecology.glt * 300),
+        SYS: Math.round(node.ecology.sys * seedKB),
+        SCR: Math.round(node.ecology.scr * seedKB),
+        DOC: Math.round(node.ecology.doc * seedKB),
+        MED: Math.round(node.ecology.med * seedKB),
+        ENT: Math.round(node.ecology.ent * seedKB),
+        GLT: Math.round(node.ecology.glt * seedKB),
       };
     }
-    node.megaTotals.SYS += Math.round(eco.sys * energyGain * 1.5);
-    node.megaTotals.SCR += Math.round(eco.scr * energyGain * 1.5);
-    node.megaTotals.DOC += Math.round(eco.doc * energyGain * 1.5);
-    node.megaTotals.MED += Math.round(eco.med * energyGain * 1.5);
-    node.megaTotals.ENT += Math.round(eco.ent * energyGain * 1.5);
-    node.megaTotals.GLT += Math.round(eco.glt * energyGain * 1.5);
+    node.megaTotals.SYS += Math.round(eco.sys * energyGain);
+    node.megaTotals.SCR += Math.round(eco.scr * energyGain);
+    node.megaTotals.DOC += Math.round(eco.doc * energyGain);
+    node.megaTotals.MED += Math.round(eco.med * energyGain);
+    node.megaTotals.ENT += Math.round(eco.ent * energyGain);
+    node.megaTotals.GLT += Math.round(eco.glt * energyGain);
     node.megaFeedCount = (node.megaFeedCount || 0) + 1;
 
-    const unit = Math.max(1, Math.round(energyGain / 12));
+    const unit = Math.max(1, Math.round(Math.log2(energyGain / 32 + 2) * 1.4));
     node.stats.hp += Math.max(2, Math.round(unit * (2.2 + eco.doc * 3 + eco.sys * 2)));
     node.stats.atk += Math.max(1, Math.round(unit * (0.7 + eco.glt * 2 + eco.sys * 1.2)));
     node.stats.def += Math.max(1, Math.round(unit * (0.6 + eco.sys * 1.8 + eco.ent * 1.6)));
     node.stats.spd += Math.max(1, Math.round(unit * (0.6 + eco.med * 1.8 + eco.scr * 1.5)));
-    node.powerBudget += Math.max(1, Math.round(energyGain / 6));
+    node.powerBudget += Math.max(1, Math.round(unit * 2));
 
     const totals = node.megaTotals;
     const sumAll = totals.SYS + totals.SCR + totals.DOC + totals.MED + totals.ENT + totals.GLT;
@@ -972,12 +1019,15 @@ export class BitMonEngine {
       const gain = Math.min(maxGain, rawGain);
 
       const oppEco = axisToEcology(req.opponentAxis);
-      active.pendingEcology = blendEcology(active.pendingEcology, oppEco, 0.08);
+      if (gain > 0) {
+        addCondensedToPool(active, oppEco, gain, gain * 1024, 0.85, []);
+        active.pendingEcology = computeWeightedPendingEcology(cur.ecology, active.condensedByAxis);
+      }
       if (cur.stage >= 5) {
         active.energy = active.energy + gain;
         if (gain > 0) this.applyMegaUnlimitedGrowth(cur, oppEco, gain);
       } else {
-        active.energy = Math.min(active.energyRequired, active.energy + gain);
+        active.energy = Math.min(active.energyRequired * 2, active.energy + gain);
       }
       active.p2pWins = (active.p2pWins || 0) + 1;
       this.persist();
@@ -986,7 +1036,7 @@ export class BitMonEngine {
         deltaEnergy: gain,
         newEnergy: active.energy,
         appliedDebuff: null,
-        summary: `🏆 战胜【${req.opponentName}】！掠夺对方 ${gain} 点数据经验（上限 50%），并吸收微弱 ${req.opponentAxis} 基因！`,
+        summary: `🏆 战胜【${req.opponentName}】！掠夺对方 ${formatKB(gain)} 浓缩数据（上限 50%），并吸收微弱 ${req.opponentAxis} 基因！`,
         snapshot: this.snapshot(),
       };
     } else {
@@ -1011,7 +1061,7 @@ export class BitMonEngine {
         deltaEnergy: -loss,
         newEnergy: active.energy,
         appliedDebuff: debuff,
-        summary: `💥 败给【${req.opponentName}】！损失 ${loss} 点数据（剩余 ${active.energy}，不会退化），并陷入异常【${debuff.label}】！`,
+        summary: `💥 败给【${req.opponentName}】！损失 ${formatKB(loss)} 浓缩数据（剩余 ${formatKB(active.energy)}，不会退化），并陷入异常【${debuff.label}】！`,
         snapshot: this.snapshot(),
       };
     }
@@ -1155,11 +1205,12 @@ function nodeToFighter(node: MonsterNode): BattleFighter {
     spriteB64: node.spriteB64,
     stats: node.stats,
     skills: node.skills,
+    organs: (node.dataOrgans || []).map((o) => o.effect),
   };
 }
 
 function requiredEnergy(stage: number): number {
-  return [60, 320, 900, 2200, 4800, 4800][Math.min(5, Math.max(0, stage))];
+  return [2048, 16384, 131072, 524288, 2097152, 2097152][Math.min(5, Math.max(0, stage))];
 }
 
 function shortId(): string {
@@ -1208,17 +1259,23 @@ function rollEvolutionOutcomeWithAscension(
 
   let rolled: EvolutionOutcome = "normal";
   const fromFailed = parentNode.evolutionOutcome === "failed";
+  const overRatio = Math.min(2.0, Math.max(1.0, active.energy / Math.max(1, active.energyRequired)));
+  const avgPurity = active.avgPurityInStage ?? 0.65;
+  const flavorDiversity = Object.keys(active.pendingFlavors || {}).length;
   const mistakes = (active.repeatedAttemptsInStage || 0) + (active.careMistakesInStage || 0) * 2;
-  const failThreshold = mistakes >= 3 ? 260 : mistakes >= 1 ? 110 : parentRare.length > 0 ? 30 : 60;
+  let failThreshold = mistakes >= 3 ? 260 : mistakes >= 1 ? 110 : parentRare.length > 0 ? 30 : 60;
+  if (avgPurity < 0.25) failThreshold += 140;
+  const miracleCut = 42 + Math.round((overRatio - 1) * 90);
+  const shinyCut = 880 - Math.round((overRatio - 1) * 110);
 
   if (fromFailed && r < 280) rolled = "miracle";
-  else if (r < 42) rolled = "miracle";
-  else if (parentNode.stage >= 1 && r >= 42 && r < 42 + failThreshold) rolled = "failed";
-  else if (ecology.glt > 0.30 || metrics.entropy > 7.35 || (r >= 340 && r < 410)) rolled = "glitch";
+  else if (r < miracleCut) rolled = "miracle";
+  else if (parentNode.stage >= 1 && r >= miracleCut && r < miracleCut + failThreshold) rolled = "failed";
+  else if (avgPurity < 0.22 || ecology.glt > 0.30 || metrics.entropy > 7.35 || (r >= 340 && r < 410)) rolled = "glitch";
   else if (metrics.isRelic && r % 100 < 48) rolled = "ancient";
   else if ((metrics.complexity > 0.72 || (active.maxFileSizeInStage || 0) > 15 * 1024 * 1024) && r % 100 < 45) rolled = "overclock";
-  else if (parentNode.legacyTraits.length > 0 && r % 100 < 52) rolled = "chimera";
-  else if (r >= 880) rolled = "shiny";
+  else if ((parentNode.legacyTraits.length > 0 || flavorDiversity >= 4) && r % 100 < 52) rolled = "chimera";
+  else if (r >= shinyCut) rolled = "shiny";
 
   if (rolled === "failed") {
     return { outcome: "failed", rareBadges: [] };
@@ -1544,4 +1601,150 @@ function applyDebuffToFighter(base: BattleFighter, debuff: BattleDebuff | null |
       break;
   }
   return { ...base, stats, openingDebuff };
+}
+
+function formatKB(kb: number): string {
+  const n = Math.max(0, Math.round(kb));
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} MB`;
+  return `${n} KB`;
+}
+
+function emptyAxisTotals(): Record<EcologyAxis, number> {
+  return { SYS: 0, SCR: 0, DOC: 0, MED: 0, ENT: 0, GLT: 0 };
+}
+
+function addCondensedToPool(
+  active: ActiveState,
+  eco: Ecology,
+  condensedKB: number,
+  rawBytes: number,
+  purity: number,
+  subFlavors: string[]
+): void {
+  if (!active.condensedByAxis) active.condensedByAxis = emptyAxisTotals();
+  if (!active.condensedByFlavor) active.condensedByFlavor = {};
+  const prevRaw = active.rawBytesInStage || 0;
+  const prevPur = active.avgPurityInStage ?? purity;
+  const addRaw = Math.max(1, rawBytes);
+  active.rawBytesInStage = prevRaw + rawBytes;
+  active.avgPurityInStage = +((prevPur * prevRaw + purity * addRaw) / Math.max(1, prevRaw + addRaw)).toFixed(3);
+
+  const kb = Math.max(0, condensedKB);
+  active.condensedByAxis.SYS += eco.sys * kb;
+  active.condensedByAxis.SCR += eco.scr * kb;
+  active.condensedByAxis.DOC += eco.doc * kb;
+  active.condensedByAxis.MED += eco.med * kb;
+  active.condensedByAxis.ENT += eco.ent * kb;
+  active.condensedByAxis.GLT += eco.glt * kb;
+
+  if (subFlavors.length > 0 && kb > 0) {
+    const share = kb / subFlavors.length;
+    for (const fl of subFlavors) {
+      active.condensedByFlavor[fl] = (active.condensedByFlavor[fl] || 0) + share;
+    }
+  }
+}
+
+function computeWeightedPendingEcology(
+  fallback: Ecology,
+  byAxis?: Record<EcologyAxis, number>
+): Ecology {
+  if (!byAxis) return { ...fallback };
+  const total = byAxis.SYS + byAxis.SCR + byAxis.DOC + byAxis.MED + byAxis.ENT + byAxis.GLT;
+  if (total <= 0.01) return { ...fallback };
+  const pure = normalizeEcology({
+    sys: byAxis.SYS,
+    scr: byAxis.SCR,
+    doc: byAxis.DOC,
+    med: byAxis.MED,
+    ent: byAxis.ENT,
+    glt: byAxis.GLT,
+  });
+  return blendEcology(fallback, pure, 0.94);
+}
+
+function condenseDataOrgans(
+  active: ActiveState,
+  ecology: Ecology,
+  avgPurity: number
+): DataOrgan[] {
+  const byFlavor = active.condensedByFlavor || {};
+  const sorted = Object.entries(byFlavor).sort((a, b) => b[1] - a[1]);
+  const organs: DataOrgan[] = [];
+  const usedEffects = new Set<DataOrganEffect>();
+
+  const flavorTable: Record<string, { name: string; axis: EcologyAxis; effect: DataOrganEffect; summary: string }> = {
+    KERNEL: { name: "微内核装甲", axis: "SYS", effect: "SHIELD_THORNS_BOOST", summary: "护盾与反伤效果 +18%" },
+    HARDWARE: { name: "总线钢骨核", axis: "SYS", effect: "SHIELD_THORNS_BOOST", summary: "护盾与反伤效果 +18%" },
+    AI_DATA: { name: "张量神经核", axis: "ENT", effect: "ENTROPY_SKILL_BOOST", summary: "全技能额外增幅 +12%" },
+    DATABASE: { name: "索引神经核", axis: "DOC", effect: "ENTROPY_SKILL_BOOST", summary: "全技能额外增幅 +12%" },
+    AUDIO: { name: "声波共振腔", axis: "MED", effect: "SPD_BLIND_BOOST", summary: "开局 SPD +12%，致盲命中压制更强" },
+    VIDEO: { name: "流媒体棱镜翼", axis: "MED", effect: "SPD_BLIND_BOOST", summary: "开局 SPD +12%，致盲命中压制更强" },
+    GRAPHICS: { name: "光栅反射甲", axis: "MED", effect: "SPD_BLIND_BOOST", summary: "开局 SPD +12%，致盲命中压制更强" },
+    MODEL_3D: { name: "多边形晶簇", axis: "ENT", effect: "OPENING_PURITY_SHIELD", summary: "战斗开局自带 14% 最大HP护盾" },
+    CRYPTO_ARC: { name: "高熵密文壁", axis: "ENT", effect: "OPENING_PURITY_SHIELD", summary: "战斗开局自带 14% 最大HP护盾" },
+    CRASH_LOG: { name: "异常捕集器", axis: "GLT", effect: "DEBUFF_AMP", summary: "腐化、削弱与寄生效果 +25%" },
+    NETWORK: { name: "抓包干扰器", axis: "SCR", effect: "DEBUFF_AMP", summary: "腐化、削弱与寄生效果 +25%" },
+    LORE_DOC: { name: "典籍校验核", axis: "DOC", effect: "HEAL_CLEANSE_BOOST", summary: "治疗与吸血回复量 +20%" },
+    CONFIG_OPS: { name: "运维自愈核", axis: "DOC", effect: "HEAL_CLEANSE_BOOST", summary: "治疗与吸血回复量 +20%" },
+    SCRIPT: { name: "异步执行器", axis: "SCR", effect: "ATK_PIERCE_BOOST", summary: "攻击与穿甲技能伤害 +12%" },
+    WEB_UI: { name: "渲染加速核", axis: "SCR", effect: "ATK_PIERCE_BOOST", summary: "攻击与穿甲技能伤害 +12%" },
+    RETRO_FONT: { name: "像素脉冲芯", axis: "MED", effect: "ATK_PIERCE_BOOST", summary: "攻击与穿甲技能伤害 +12%" },
+  };
+
+  for (const [fl, kb] of sorted) {
+    if (organs.length >= 2) break;
+    const def = flavorTable[fl];
+    if (!def || usedEffects.has(def.effect)) continue;
+    usedEffects.add(def.effect);
+    organs.push({
+      id: `org_${fl.toLowerCase()}`,
+      name: def.name,
+      flavor: fl,
+      axis: def.axis,
+      effect: def.effect,
+      summary: def.summary,
+      condensedKB: Math.round(kb),
+    });
+  }
+
+  const dom = dominantAxis(ecology);
+  const domVal = { SYS: ecology.sys, SCR: ecology.scr, DOC: ecology.doc, MED: ecology.med, ENT: ecology.ent, GLT: ecology.glt }[dom];
+  if (domVal >= 0.72 && avgPurity >= 0.45 && !usedEffects.has("SPECIALIST_OVERDRIVE")) {
+    const spec: DataOrgan = {
+      id: `org_spec_${dom.toLowerCase()}`,
+      name: `${dom}纯度专精核`,
+      flavor: dom,
+      axis: dom,
+      effect: "SPECIALIST_OVERDRIVE",
+      summary: "高纯度单系专精，全技能效果 +15%",
+      condensedKB: Math.round(active.energy),
+    };
+    if (organs.length >= 2) organs[1] = spec;
+    else organs.push(spec);
+  }
+
+  if (organs.length === 0) {
+    const fallbackByAxis: Record<EcologyAxis, { name: string; effect: DataOrganEffect; summary: string }> = {
+      SYS: { name: "微内核装甲", effect: "SHIELD_THORNS_BOOST", summary: "护盾与反伤效果 +18%" },
+      SCR: { name: "异步执行器", effect: "ATK_PIERCE_BOOST", summary: "攻击与穿甲技能伤害 +12%" },
+      DOC: { name: "典籍校验核", effect: "HEAL_CLEANSE_BOOST", summary: "治疗与吸血回复量 +20%" },
+      MED: { name: "声光棱镜翼", effect: "SPD_BLIND_BOOST", summary: "开局 SPD +12%，致盲命中压制更强" },
+      ENT: { name: "高熵密文壁", effect: "OPENING_PURITY_SHIELD", summary: "战斗开局自带 14% 最大HP护盾" },
+      GLT: { name: "异常捕集器", effect: "DEBUFF_AMP", summary: "腐化、削弱与寄生效果 +25%" },
+    };
+    const fb = fallbackByAxis[dom];
+    organs.push({
+      id: `org_axis_${dom.toLowerCase()}`,
+      name: fb.name,
+      flavor: dom,
+      axis: dom,
+      effect: fb.effect,
+      summary: fb.summary,
+      condensedKB: Math.round(active.energy),
+    });
+  }
+
+  return organs;
 }

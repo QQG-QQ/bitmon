@@ -284,8 +284,11 @@ interface RuntimeFighter {
 
 function makeRuntime(info: BattleFighter): RuntimeFighter {
   const maxHp = Math.max(20, info.stats.hp);
+  const organs = info.organs || [];
+  const initShield = organs.includes("OPENING_PURITY_SHIELD") ? Math.max(8, Math.round(maxHp * 0.14)) : 0;
+  const initSpdBonus = organs.includes("SPD_BLIND_BOOST") ? Math.max(2, Math.round(info.stats.spd * 0.12)) : 0;
   return {
-    info, hp: maxHp, maxHp, shield: 0, atkBonus: 0, defBonus: 0, spdBonus: 0,
+    info, hp: maxHp, maxHp, shield: initShield, atkBonus: 0, defBonus: 0, spdBonus: initSpdBonus,
     thorns: 0, dotCorrupt: 0, junkStacks: 0,
     stunTurns: 0, stunImmune: 0, silenceTurns: 0, vulnTurns: info.openingDebuff ? 2 : 0, blindTurns: info.openingDebuff ? 2 : 0,
     leechDot: 0, leechTurns: 0,
@@ -398,133 +401,7 @@ function triggerSkills(turn: number, side: "left" | "right", actor: RuntimeFight
   for (let i = 0; i < actor.info.skills.length; i++) {
     const sk = actor.info.skills[i];
     if (sk.trigger !== trigger || actor.cooldowns[i] > 0) continue;
-    actor.cooldowns[i] = sk.cooldown;
-    const junkPenalty = actor.junkStacks > 0 ? (actor.junkStacks--, 0.78) : 1.0;
-    const repeats = sk.modifiers.includes("ECHO_ONCE") && turn % 2 === 1 ? 2 : 1;
-
-    for (let rep = 0; rep < repeats; rep++) {
-      const mult = ecologyMultiplier(sk.axis, target.info.axis);
-      const entBonus = sk.modifiers.includes("SCALE_ENTROPY") ? 1 + (actor.info.entropy / 8) * 0.22 : 1.0;
-      const multiHit = sk.modifiers.includes("MULTI_HIT");
-      if (sk.modifiers.includes("CLEANSE")) {
-        actor.dotCorrupt = 0;
-        actor.junkStacks = 0;
-        actor.silenceTurns = 0;
-        actor.vulnTurns = 0;
-        actor.blindTurns = 0;
-        actor.leechTurns = 0;
-      }
-
-      const parts: string[] = [];
-      const atk = Math.max(4, actor.info.stats.atk + actor.atkBonus);
-      for (const ef of sk.effects) {
-        const scaled = Math.round(ef.value * entBonus * junkPenalty);
-        switch (ef.kind) {
-          case "DMG_FLAT": {
-            const vulnMul = target.vulnTurns > 0 ? 1.25 : 1.0;
-            const effDef = Math.max(0, target.info.stats.def + target.defBonus);
-            const net = Math.max(4, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul) - Math.floor(effDef / 3));
-            const dealt = multiHit
-              ? applyDamage(target, Math.max(2, Math.floor(net * 0.55)), false) + applyDamage(target, Math.max(2, Math.floor(net * 0.55)), false)
-              : applyDamage(target, net, false);
-            parts.push(`造成 ${dealt} 伤害`);
-            break;
-          }
-          case "DMG_PIERCE": {
-            const vulnMul = target.vulnTurns > 0 ? 1.25 : 1.0;
-            const base = Math.max(5, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul));
-            parts.push(`穿甲伤害 ${applyDamage(target, base, true)}`);
-            break;
-          }
-          case "SHIELD": {
-            const v = Math.max(4, scaled);
-            actor.shield += v;
-            parts.push(`获得 ${v} 护盾`);
-            break;
-          }
-          case "HEAL": {
-            const v = Math.max(4, scaled);
-            actor.hp = Math.min(actor.maxHp, actor.hp + v);
-            parts.push(`回复 ${v} HP`);
-            break;
-          }
-          case "THORNS": {
-            const v = Math.max(3, scaled);
-            actor.thorns += v;
-            parts.push(`附加 ${v} 反伤`);
-            break;
-          }
-          case "BUFF_STAT": {
-            actor.atkBonus += Math.max(2, Math.floor(scaled / 2));
-            actor.spdBonus += Math.max(1, Math.floor(scaled / 3));
-            parts.push("强化攻速");
-            break;
-          }
-          case "DEBUFF_STAT": {
-            const drop = Math.max(2, Math.floor(scaled / 2));
-            target.atkBonus -= drop;
-            target.defBonus -= Math.max(2, Math.floor(drop * 0.8));
-            parts.push(`降频削弱对手攻防 -${drop}`);
-            break;
-          }
-          case "STUN_FREEZE": {
-            if (target.stunImmune <= 0) {
-              target.stunTurns = 1;
-              parts.push("死锁冻结对手 1 回合");
-            } else {
-              parts.push("对手解控免疫冻结");
-            }
-            break;
-          }
-          case "SILENCE_MUTE": {
-            target.silenceTurns = Math.max(target.silenceTurns, 2);
-            parts.push("静音封锁对手技能 2 回合");
-            break;
-          }
-          case "SHATTER_DEF": {
-            const broken = Math.floor(target.shield / 2);
-            target.shield = Math.max(0, target.shield - broken);
-            target.vulnTurns = Math.max(target.vulnTurns, 2);
-            target.defBonus -= Math.max(2, Math.floor(scaled / 3));
-            parts.push(broken > 0 ? `碎盾 -${broken} 并施加 2 回合易伤` : "破甲并施加 2 回合易伤(+25%伤害)");
-            break;
-          }
-          case "BLIND_NOISE": {
-            target.blindTurns = Math.max(target.blindTurns, 2);
-            parts.push("施加 2 回合花屏致盲(易Miss)");
-            break;
-          }
-          case "LEECH_DRAIN": {
-            target.leechDot = Math.max(4, Math.floor(scaled * 0.65));
-            target.leechTurns = Math.max(target.leechTurns, 2);
-            parts.push(`寄生吸取(${target.leechDot}/回合×2)`);
-            break;
-          }
-          case "DOT_CORRUPT": {
-            const v = Math.max(4, scaled);
-            target.dotCorrupt += v;
-            parts.push(`施加 ${v} 腐化`);
-            break;
-          }
-          case "STEAL_SPEED": {
-            const s = Math.max(2, Math.floor(scaled / 2));
-            actor.spdBonus += s;
-            target.spdBonus -= s;
-            parts.push(`窃取 ${s} 速度`);
-            break;
-          }
-          case "INJECT_JUNK": {
-            target.junkStacks += 1;
-            for (let k = 0; k < target.cooldowns.length; k++) target.cooldowns[k] += 1;
-            parts.push("塞入垃圾数据延缓冷却");
-            break;
-          }
-        }
-      }
-      const repTag = rep > 0 ? " (递归复读!)" : "";
-      pushLog(logs, turn, side, actor.info.name, sk.name, `${actor.info.name} 触发【${sk.name}】${repTag}：${parts.join("，")}`, side, actor, target);
-      if (target.hp <= 0 || actor.hp <= 0) break;
-    }
+    castSpecificSkill(turn, side, actor, target, i, logs);
     return true;
   }
   return false;
@@ -862,6 +739,15 @@ function castSpecificSkill(
   actor.cooldowns[idx] = sk.cooldown;
   const junkPenalty = actor.junkStacks > 0 ? (actor.junkStacks--, 0.78) : 1.0;
   const repeats = sk.modifiers.includes("ECHO_ONCE") && turn % 2 === 1 ? 2 : 1;
+  const organs = actor.info.organs || [];
+  const globalOrganMul =
+    (organs.includes("ENTROPY_SKILL_BOOST") ? 1.12 : 1.0) *
+    (organs.includes("SPECIALIST_OVERDRIVE") ? 1.15 : 1.0);
+  const atkOrganMul = organs.includes("ATK_PIERCE_BOOST") ? 1.12 : 1.0;
+  const defOrganMul = organs.includes("SHIELD_THORNS_BOOST") ? 1.18 : 1.0;
+  const healOrganMul = organs.includes("HEAL_CLEANSE_BOOST") ? 1.20 : 1.0;
+  const debuffOrganMul = organs.includes("DEBUFF_AMP") ? 1.25 : 1.0;
+  const blindOrganBonus = organs.includes("SPD_BLIND_BOOST") ? 1 : 0;
 
   for (let rep = 0; rep < repeats; rep++) {
     const mult = ecologyMultiplier(sk.axis, target.info.axis);
@@ -874,37 +760,109 @@ function castSpecificSkill(
 
     const parts: string[] = [];
     const atk = Math.max(4, actor.info.stats.atk + actor.atkBonus);
+    const def = Math.max(4, actor.info.stats.def + actor.defBonus);
+    const spd = Math.max(4, actor.info.stats.spd + actor.spdBonus);
+    const targetSpd = Math.max(4, target.info.stats.spd + target.spdBonus);
     for (const ef of sk.effects) {
-      const scaled = Math.round(ef.value * entBonus * junkPenalty);
+      const scaled = Math.round(ef.value * entBonus * junkPenalty * globalOrganMul);
       const vulnMul = target.vulnTurns > 0 ? 1.25 : 1.0;
       const effDef = Math.max(0, target.info.stats.def + target.defBonus);
       switch (ef.kind) {
         case "DMG_FLAT": {
-          const net = Math.max(4, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul) - Math.floor(effDef / 3));
+          const net = Math.max(4, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul * atkOrganMul) - Math.floor(effDef / 3));
+          const hitRatio = spd > targetSpd ? 0.60 : 0.55;
           const dealt = multiHit
-            ? applyDamage(target, Math.max(2, Math.floor(net * 0.55)), false) + applyDamage(target, Math.max(2, Math.floor(net * 0.55)), false)
+            ? applyDamage(target, Math.max(2, Math.floor(net * hitRatio)), false) + applyDamage(target, Math.max(2, Math.floor(net * hitRatio)), false)
             : applyDamage(target, net, false);
           parts.push(`造成 ${dealt} 伤害`);
           break;
         }
         case "DMG_PIERCE": {
-          const base = Math.max(5, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul));
+          const base = Math.max(5, Math.round((scaled + Math.floor(atk / 2)) * mult * vulnMul * atkOrganMul));
           parts.push(`穿甲伤害 ${applyDamage(target, base, true)}`);
           break;
         }
-        case "SHIELD": { const v = Math.max(4, scaled); actor.shield += v; parts.push(`获得 ${v} 护盾`); break; }
-        case "HEAL": { const v = Math.max(4, scaled); actor.hp = Math.min(actor.maxHp, actor.hp + v); parts.push(`回复 ${v} HP`); break; }
-        case "THORNS": { const v = Math.max(3, scaled); actor.thorns += v; parts.push(`附加 ${v} 反伤`); break; }
-        case "BUFF_STAT": { actor.atkBonus += Math.max(2, Math.floor(scaled / 2)); actor.spdBonus += Math.max(1, Math.floor(scaled / 3)); parts.push("强化攻速"); break; }
-        case "DEBUFF_STAT": { const drop = Math.max(2, Math.floor(scaled / 2)); target.atkBonus -= drop; target.defBonus -= Math.max(2, Math.floor(drop * 0.8)); parts.push(`降频削弱攻防 -${drop}`); break; }
-        case "DOT_CORRUPT": { const v = Math.max(4, scaled); target.dotCorrupt += v; parts.push(`施加 ${v} 腐化`); break; }
-        case "STEAL_SPEED": { const st = Math.max(2, Math.floor(scaled / 2)); actor.spdBonus += st; target.spdBonus -= st; parts.push(`窃取 ${st} 速度`); break; }
-        case "INJECT_JUNK": { target.junkStacks += 1; for (let k = 0; k < target.cooldowns.length; k++) target.cooldowns[k] += 1; parts.push("塞入垃圾延缓冷却"); break; }
-        case "STUN_FREEZE": { if (target.stunImmune <= 0) { target.stunTurns = 1; parts.push("死锁冻结对手 1 回合"); } else { parts.push("对手免疫冻结"); } break; }
-        case "SILENCE_MUTE": { target.silenceTurns = Math.max(target.silenceTurns, 2); parts.push("静音封锁对手技能 2 回合"); break; }
-        case "SHATTER_DEF": { const br = Math.floor(target.shield / 2); target.shield = Math.max(0, target.shield - br); target.vulnTurns = Math.max(target.vulnTurns, 2); target.defBonus -= Math.max(2, Math.floor(scaled / 3)); parts.push(br > 0 ? `碎盾 -${br} 并施加易伤` : "破甲并施加 2 回合易伤"); break; }
-        case "BLIND_NOISE": { target.blindTurns = Math.max(target.blindTurns, 2); parts.push("花屏致盲 2 回合"); break; }
-        case "LEECH_DRAIN": { target.leechDot = Math.max(4, Math.floor(scaled * 0.65)); target.leechTurns = Math.max(target.leechTurns, 2); parts.push(`寄生吸取(${target.leechDot}/回合)`); break; }
+        case "SHIELD": {
+          const v = Math.max(4, Math.round((scaled + Math.floor(def * 0.45)) * defOrganMul));
+          actor.shield += v;
+          parts.push(`获得 ${v} 护盾`);
+          break;
+        }
+        case "HEAL": {
+          const v = Math.max(4, Math.round((scaled + Math.floor(actor.maxHp * 0.05)) * healOrganMul));
+          actor.hp = Math.min(actor.maxHp, actor.hp + v);
+          parts.push(`回复 ${v} HP`);
+          break;
+        }
+        case "THORNS": {
+          const v = Math.max(3, Math.round((scaled + Math.floor(def * 0.25)) * defOrganMul));
+          actor.thorns += v;
+          parts.push(`附加 ${v} 反伤`);
+          break;
+        }
+        case "BUFF_STAT": {
+          actor.atkBonus += Math.max(2, Math.floor(scaled / 2));
+          actor.spdBonus += Math.max(1, Math.floor(scaled / 3));
+          parts.push("强化攻速");
+          break;
+        }
+        case "DEBUFF_STAT": {
+          const drop = Math.max(2, Math.round((scaled / 2) * debuffOrganMul));
+          target.atkBonus -= drop;
+          target.defBonus -= Math.max(2, Math.floor(drop * 0.8));
+          parts.push(`降频削弱攻防 -${drop}`);
+          break;
+        }
+        case "DOT_CORRUPT": {
+          const v = Math.max(4, Math.round(scaled * debuffOrganMul));
+          target.dotCorrupt += v;
+          parts.push(`施加 ${v} 腐化`);
+          break;
+        }
+        case "STEAL_SPEED": {
+          const st = Math.max(2, Math.floor(scaled / 2) + Math.floor(spd * 0.12));
+          actor.spdBonus += st;
+          target.spdBonus -= st;
+          parts.push(`窃取 ${st} 速度`);
+          break;
+        }
+        case "INJECT_JUNK": {
+          target.junkStacks += 1;
+          for (let k = 0; k < target.cooldowns.length; k++) target.cooldowns[k] += 1;
+          parts.push("塞入垃圾延缓冷却");
+          break;
+        }
+        case "STUN_FREEZE": {
+          if (target.stunImmune <= 0) { target.stunTurns = 1; parts.push("死锁冻结对手 1 回合"); }
+          else { parts.push("对手免疫冻结"); }
+          break;
+        }
+        case "SILENCE_MUTE": {
+          target.silenceTurns = Math.max(target.silenceTurns, 2);
+          parts.push("静音封锁对手技能 2 回合");
+          break;
+        }
+        case "SHATTER_DEF": {
+          const br = Math.floor(target.shield / 2);
+          target.shield = Math.max(0, target.shield - br);
+          target.vulnTurns = Math.max(target.vulnTurns, 2);
+          target.defBonus -= Math.max(2, Math.floor(scaled / 3));
+          parts.push(br > 0 ? `碎盾 -${br} 并施加易伤` : "破甲并施加 2 回合易伤");
+          break;
+        }
+        case "BLIND_NOISE": {
+          const dur = 2 + blindOrganBonus;
+          target.blindTurns = Math.max(target.blindTurns, dur);
+          parts.push(`花屏致盲 ${dur} 回合`);
+          break;
+        }
+        case "LEECH_DRAIN": {
+          const baseLeech = Math.floor(scaled * 0.65) + Math.floor(actor.maxHp * 0.025);
+          target.leechDot = Math.max(4, Math.round(baseLeech * healOrganMul * debuffOrganMul));
+          target.leechTurns = Math.max(target.leechTurns, 2);
+          parts.push(`寄生吸取(${target.leechDot}/回合)`);
+          break;
+        }
       }
     }
     const repTag = rep > 0 ? " (递归复读!)" : "";

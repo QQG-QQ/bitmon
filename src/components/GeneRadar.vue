@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ActiveState, AXIS_META, Ecology, EcologyAxis, FeedLogEntry, FLAVOR_LABELS, MonsterNode, POLARITY_TITLES, Skill } from "../types";
+import { ActiveState, AXIS_META, Ecology, EcologyAxis, FeedLogEntry, FLAVOR_LABELS, formatDataKB, formatRawBytes, MonsterNode, POLARITY_TITLES, Skill } from "../types";
 
 const props = defineProps<{
   node: MonsterNode;
@@ -151,6 +151,10 @@ function moveSkill(idx: number, delta: number) {
           <b>{{ active.satiety ?? 80 }}% / {{ active.careMistakesInStage ?? 0 }}次</b>
         </div>
         <div class="metric-row">
+          <span>本阶段吞噬 / 纯度</span>
+          <b>{{ formatRawBytes(active.rawBytesInStage || 0) }} · {{ Math.round((active.avgPurityInStage ?? 0.65) * 100) }}%</b>
+        </div>
+        <div class="metric-row">
           <span>阶段战力预算</span>
           <b>{{ node.powerBudget }} pt</b>
         </div>
@@ -211,11 +215,29 @@ function moveSkill(idx: number, delta: number) {
       <div class="mega-grid">
         <div v-for="ax in axes" :key="ax" class="mega-cell">
           <span :style="{ color: AXIS_META[ax].color }">{{ ax }}</span>
-          <b>{{ node.megaTotals[ax] || 0 }}</b>
+          <b>{{ formatDataKB(node.megaTotals[ax] || 0) }}</b>
         </div>
       </div>
       <div class="muted" style="margin-top: 4px;">
         任意一项数据超过其余五项之和的两倍，将保持原怪兽本体并叠加对应极性武装/光环改造！
+      </div>
+    </div>
+
+    <div v-if="node.dataOrgans && node.dataOrgans.length > 0" class="card">
+      <div class="card-title">
+        凝结数据器官 ({{ node.dataOrgans.length }})
+        <span v-if="node.evolveOverCondense && node.evolveOverCondense > 1" style="color: #facc15; margin-left: 6px; font-weight: 400;">
+          过饱和进化 {{ Math.round(node.evolveOverCondense * 100) }}% · 纯度 {{ Math.round((node.evolvePurity ?? 0.65) * 100) }}%
+        </span>
+      </div>
+      <div class="organ-list">
+        <div v-for="org in node.dataOrgans" :key="org.id" class="organ-item" :style="{ borderLeftColor: AXIS_META[org.axis].color }">
+          <div class="organ-head">
+            <strong :style="{ color: AXIS_META[org.axis].color }">🧬 {{ org.name }}</strong>
+            <span class="skill-meta">{{ formatDataKB(org.condensedKB) }}</span>
+          </div>
+          <div class="skill-desc">{{ org.summary }}</div>
+        </div>
       </div>
     </div>
 
@@ -280,7 +302,7 @@ function moveSkill(idx: number, delta: number) {
         <div v-for="f in recentFeeds.slice(0, 6)" :key="f.id" class="feed-item">
           <span class="feed-ext" :style="{ color: AXIS_META[f.dominantAxis].color }">.{{ f.ext }}</span>
           <span class="feed-txt">{{ f.reaction }}</span>
-          <span class="feed-gain">+{{ f.energyGain }}</span>
+          <span class="feed-gain">+{{ formatDataKB(f.energyGain) }}</span>
         </div>
       </div>
     </div>
@@ -409,6 +431,10 @@ function moveSkill(idx: number, delta: number) {
   font-size: 11px;
 }
 
+.organ-list { display: flex; flex-direction: column; gap: 5px; }
+.organ-item { background: #0c1320; border: 1px solid #24324a; border-left: 3px solid #38bdf8; border-radius: 4px; padding: 5px 7px; }
+.organ-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; font-size: 11px; }
+
 .skill-list {
   display: flex;
   flex-direction: column;
@@ -496,7 +522,7 @@ function moveSkill(idx: number, delta: number) {
 
 .feed-item {
   display: grid;
-  grid-template-columns: 46px 1fr 30px;
+  grid-template-columns: 46px 1fr 56px;
   gap: 6px;
   align-items: center;
   font-size: 11px;

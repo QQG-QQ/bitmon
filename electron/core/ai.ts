@@ -32,6 +32,8 @@ export interface MutationSeed {
   parentPalette: string[];
   lineageMarks: string[];
   existingNames: string[];
+  distillSummary?: string;
+  organHints?: string[];
 }
 
 export interface AiConceptOutput {
@@ -70,6 +72,10 @@ export async function requestAiConcept(
     `Mandatory completely-random creature archetype for THIS stage: ${mutation.archetypeHint} (body_plan=${mutation.bodyPlan}). Fuse the eaten file data flavors & ecology directly into this creature body as armor, organs, patterns, and weapons!`,
     `Unique random mutation quirk: ${mutation.quirk}`,
     `Evolution event type: ${mutation.outcome.toUpperCase()}`,
+    mutation.distillSummary ? `Condensed data distillation summary: ${mutation.distillSummary}` : "",
+    mutation.organHints && mutation.organHints.length > 0
+      ? `Manifested Data Organs to fuse into the monster design: ${mutation.organHints.join("; ")}`
+      : "", 
     mutation.rareBadges.length >= 2
       ? `DOUBLE-RARE ASCENDED BLOODLINE (${mutation.rareBadges.join(" + ").toUpperCase()}): This legendary evolution stacks TWO rare traits together — fuse both rare visual themes into an awe-inspiring apex design!`
       : "",

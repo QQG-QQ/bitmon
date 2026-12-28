@@ -52,6 +52,26 @@ export interface Skill {
   budgetCost: number;
 }
 
+export type DataOrganEffect =
+  | "SHIELD_THORNS_BOOST"
+  | "ENTROPY_SKILL_BOOST"
+  | "SPD_BLIND_BOOST"
+  | "OPENING_PURITY_SHIELD"
+  | "DEBUFF_AMP"
+  | "HEAL_CLEANSE_BOOST"
+  | "ATK_PIERCE_BOOST"
+  | "SPECIALIST_OVERDRIVE";
+
+export interface DataOrgan {
+  id: string;
+  name: string;
+  flavor: string;
+  axis: EcologyAxis;
+  effect: DataOrganEffect;
+  summary: string;
+  condensedKB: number;
+}
+
 export interface LegacyTrait {
   label: string;
   axis: EcologyAxis;
@@ -78,6 +98,11 @@ export interface MonsterNode {
   polarityMode?: EcologyAxis | null;
   megaTotals?: Record<EcologyAxis, number>;
   megaFeedCount?: number;
+  dataOrgans?: DataOrgan[];
+  evolvePurity?: number;
+  evolveOverCondense?: number;
+  evolveRawBytes?: number;
+  evolveCondensedKB?: number;
   createdAt: string;
 }
 
@@ -134,6 +159,10 @@ export interface ActiveState {
   battleDebuff?: BattleDebuff | null;
   p2pWins?: number;
   p2pLosses?: number;
+  rawBytesInStage?: number;
+  condensedByAxis?: Record<EcologyAxis, number>;
+  condensedByFlavor?: Record<string, number>;
+  avgPurityInStage?: number;
 }
 
 export interface AiConfig {
@@ -389,7 +418,7 @@ export const OUTCOME_META: Record<EvolutionOutcome, { label: string; color: stri
   chimera: { label: "🧬 嵌合异变", color: "#c084fc" },
 };
 
-export const STAGE_DATA_LABELS = ["64 KB", "512 KB", "4 MB", "32 MB", "256 MB", "∞ 无限成长"];
+export const STAGE_DATA_LABELS = ["2 MB", "16 MB", "128 MB", "512 MB", "2 GB", "∞ 无限浓缩"];
 export const POLARITY_TITLES: Record<EcologyAxis, string> = {
   SYS: "钢穹武装形态",
   SCR: "超维卫星形态",
@@ -398,3 +427,18 @@ export const POLARITY_TITLES: Record<EcologyAxis, string> = {
   ENT: "奇点晶簇形态",
   GLT: "裂变错乱形态",
 };
+
+export function formatDataKB(kb: number): string {
+  const n = Math.max(0, Math.round(kb || 0));
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} MB`;
+  return `${n} KB`;
+}
+
+export function formatRawBytes(bytes: number): string {
+  const b = Math.max(0, bytes || 0);
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
