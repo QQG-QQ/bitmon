@@ -118,7 +118,7 @@ export async function requestAiConcept(
   ].join("\n");
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 90_000);
+  const timer: ReturnType<typeof setTimeout> | null = null;
   let rawText = "";
 
   try {
@@ -175,7 +175,7 @@ export async function requestAiConcept(
       rawText = json?.choices?.[0]?.message?.content || "";
     }
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 
   const parsed = JSON.parse(extractJsonObject(rawText));
@@ -225,7 +225,7 @@ export async function requestAiPixelSprite(
     visualPrompt;
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 60_000);
+  const timer: ReturnType<typeof setTimeout> | null = null;
   let imgBuf: Buffer;
 
   try {
@@ -313,7 +313,7 @@ export async function requestAiPixelSprite(
       }
     }
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 
   const decoded = decoder(imgBuf);
@@ -360,7 +360,7 @@ export async function testTextConnection(cfg: AiConfig): Promise<string> {
   if (!cfg.textApiKey.trim()) throw new Error("请先填写文本 API Key");
   if (!cfg.textBaseUrl.trim() || !cfg.textModel.trim()) throw new Error("请先填写 Base URL 和模型名称");
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18_000);
+  const timer: ReturnType<typeof setTimeout> | null = null;
   try {
     if (cfg.textProvider === "gemini") {
       const base = cfg.textBaseUrl.replace(/\/+$/, "");
@@ -399,7 +399,7 @@ export async function testTextConnection(cfg: AiConfig): Promise<string> {
       return `✅ 文本接口连通成功（${cfg.textModel.trim()}）`;
     }
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -434,7 +434,7 @@ export async function requestAiSvgPixelSprite(
   ].join("\n");
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 120_000);
+  const timer: ReturnType<typeof setTimeout> | null = null;
   let raw = "";
 
   try {
@@ -483,7 +483,7 @@ export async function requestAiSvgPixelSprite(
       raw = json?.choices?.[0]?.message?.content || "";
     }
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 
   const safeSvg = sanitizeSvgSnippet(raw);
@@ -516,7 +516,7 @@ export async function fetchAvailableModels(cfg: AiConfig): Promise<{ textModels:
   if (!cfg.textApiKey.trim()) throw new Error("请先填写 API Key");
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 18_000);
+  const timer: ReturnType<typeof setTimeout> | null = null;
   const allIds: string[] = [];
 
   try {
@@ -554,7 +554,7 @@ export async function fetchAvailableModels(cfg: AiConfig): Promise<{ textModels:
       }
     }
   } finally {
-    clearTimeout(timer);
+    if (timer) clearTimeout(timer);
   }
 
   const unique = [...new Set(allIds)].sort((a, b) => a.localeCompare(b));

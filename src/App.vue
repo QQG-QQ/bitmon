@@ -42,6 +42,7 @@ const draggingOver = ref(false);
 let dragDepth = 0;
 let bubbleTimer: number | null = null;
 let lifeTimer: number | null = null;
+let unsubBrainProgress: (() => void) | null = null;
 
 let pointerDown = false;
 let pointerDragged = false;
@@ -159,6 +160,13 @@ async function handleEvolveLiveBrain(directive: string) {
   } finally {
     brainBusy.value = false;
   }
+}
+
+async function handleCancelLiveBrain() {
+  try {
+    await window.bitmonApi.cancelLiveBrain();
+    brainStatus.value = "⏹ 正在取消本次自主进化…";
+  } catch { /* ignore */ }
 }
 
 async function handleRepairLiveBrain() {
@@ -431,6 +439,7 @@ function onWinDrop(ev: DragEvent) {
 }
 
 onMounted(async () => {
+  unsubBrainProgress = window.bitmonApi.onLiveBrainProgress((msg) => { brainStatus.value = msg; });
   await refresh();
   await bootLiveBrain();
   window.addEventListener("mousemove", onGlobalMouseMove);
@@ -461,6 +470,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("dragleave", onWinDragLeave);
   window.removeEventListener("drop", onWinDrop);
   if (lifeTimer !== null) clearInterval(lifeTimer);
+  unsubBrainProgress?.();
   unmountLiveBrain();
 });
 </script>
@@ -640,6 +650,7 @@ onBeforeUnmount(() => {
             :busy="brainBusy"
             :status-msg="brainStatus"
             @evolve-brain="handleEvolveLiveBrain"
+            @cancel-brain="handleCancelLiveBrain"
             @repair-brain="handleRepairLiveBrain"
             @rollback-brain="handleRollbackLiveBrain"
             @toggle-auto="handleToggleBrainAuto"

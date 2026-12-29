@@ -398,6 +398,8 @@ export interface BitMonBridge {
   rollbackLiveBrain: (targetGen: number) => Promise<LiveBrainBundle>;
   saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) => Promise<LiveBrainBundle>;
   evolveLiveBrain: (userDirective?: string) => Promise<LiveBrainBundle>;
+  cancelLiveBrain: () => Promise<void>;
+  onLiveBrainProgress: (cb: (msg: string) => void) => () => void;
   repairLiveBrain: (brokenFiles: Record<string, string>, errMsg: string) => Promise<LiveBrainBundle>;
   liveBrainStorageGet: (key: string) => Promise<any>;
   liveBrainStorageSet: (key: string, val: unknown) => Promise<void>;

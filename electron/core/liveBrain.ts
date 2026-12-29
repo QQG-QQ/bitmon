@@ -497,45 +497,116 @@ You have FULL freedom across BOTH Electron Main Process (Node.js) AND Renderer U
    - \`ctx.registerRingAction\`, \`ctx.registerPetOverlay\`, \`ctx.registerStageWidget\`, \`ctx.setStageBadge\`, \`ctx.onEvent\`, \`ctx.getSnapshot\`, \`ctx.speak\`, \`ctx.toast\`, \`ctx.storage.get/set\`, \`ctx.callAiText\`, \`ctx.pickReadOnlyFile\`.
 
 3. \`theme.css\`: live CSS injected into document. Additional helper .mjs files allowed (e.g. \`modules/sim.mjs\`).
-Rules: valid ES2022 JS (no TS/JSX/npm imports), clean up timers/listeners/servers in cleanup callbacks, preserve useful existing evolved features while boldly evolving new cross-process rules/UI/tools!
+Rules: valid ES2022 JS (no TS/JSX/npm imports), clean up timers/listeners/servers in cleanup callbacks, keep each file concise and well-structured (~40-150 lines per file so generation is fast and clean), preserve useful existing evolved features while boldly evolving new cross-process rules/UI/tools!
 `;
 
-async function callUnifiedTextAi(cfg: AiConfig, systemPrompt: string, userPrompt: string, timeoutMs = 130_000): Promise<string> {
-  if (!cfg.enabled || !cfg.textApiKey.trim()) throw new Error("请先在「AI 混合」页面配置并启用 AI 接口");
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
-  try {
-    if (cfg.textProvider === "gemini") {
-      const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
-      const model = cfg.textModel || "gemini-2.5-flash";
-      const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
-        method: "POST", signal: ac.signal, headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: { temperature: 0.78, responseMimeType: "application/json" },
-        }),
-      });
-      if (!res.ok) throw new Error(`Gemini 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
-      const data = (await res.json()) as any;
-      return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+async function readOpenAiSseOrJson(
+  res: Response,
+  onProgress?: (msg: string) => void
+): Promise<string> {
+  const ct = (res.headers.get("content-type") || "").toLowerCase();
+  if (!ct.includes("text/event-stream") || !res.body) {
+    const data = (await res.json()) as any;
+    return String(data?.choices?.[0]?.message?.content || "");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  let content = "";
+  let reasoningChars = 0;
+  const startedAt = Date.now();
+  let lastEmit = 0;
+
+  const emitProgress = (force = false) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastEmit < 600) return;
+    lastEmit = now;
+    const sec = Math.max(1, Math.round((now - startedAt) / 1000));
+    if (content.length > 0) {
+      onProgress(`🧬 AI 正在流式编写双端活体源码… 已生成 ${content.length} 字符（${sec}s）`);
+    } else if (reasoningChars > 0) {
+      onProgress(`🧠 AI 正在深度推理设计架构… 已思考 ${reasoningChars} 字符（${sec}s）`);
     } else {
-      const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-      const model = cfg.textModel || "gpt-4o-mini";
-      const res = await fetch(`${base}/chat/completions`, {
-        method: "POST", signal: ac.signal,
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
-        body: JSON.stringify({
-          model, temperature: 0.78,
-          messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
-        }),
-      });
-      if (!res.ok) throw new Error(`AI 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
-      const data = (await res.json()) as any;
-      return String(data?.choices?.[0]?.message?.content || "");
+      onProgress(`⏳ 已连接模型，等待首字节输出…（${sec}s）`);
     }
-  } finally {
-    clearTimeout(timer);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nlIdx = buf.indexOf("\n");
+    while (nlIdx >= 0) {
+      const line = buf.slice(0, nlIdx).trim();
+      buf = buf.slice(nlIdx + 1);
+      nlIdx = buf.indexOf("\n");
+      if (!line || !line.startsWith("data:")) continue;
+      const dataStr = line.slice(5).trim();
+      if (!dataStr || dataStr === "[DONE]") continue;
+      try {
+        const chunk = JSON.parse(dataStr) as any;
+        const delta = chunk?.choices?.[0]?.delta;
+        if (delta) {
+          if (typeof delta.reasoning_content === "string") {
+            reasoningChars += delta.reasoning_content.length;
+          }
+          if (typeof delta.content === "string") {
+            content += delta.content;
+          }
+          emitProgress(false);
+        }
+      } catch {
+        // ignore partial non-JSON keepalive lines
+      }
+    }
+  }
+  emitProgress(true);
+  return content;
+}
+
+async function callUnifiedTextAi(
+  cfg: AiConfig,
+  systemPrompt: string,
+  userPrompt: string,
+  opts?: { signal?: AbortSignal; onProgress?: (msg: string) => void }
+): Promise<string> {
+  if (!cfg.enabled || !cfg.textApiKey.trim()) throw new Error("请先在「AI」页面配置并启用 AI 接口");
+  opts?.onProgress?.("🚀 正在向 AI 发送双端活体源码与数据基因（无超时限制，支持手动取消）…");
+
+  if (cfg.textProvider === "gemini") {
+    const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+    const model = cfg.textModel || "gemini-2.5-flash";
+    const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
+      method: "POST",
+      signal: opts?.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+        generationConfig: { temperature: 0.78, responseMimeType: "application/json" },
+      }),
+    });
+    if (!res.ok) throw new Error(`Gemini 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
+    const data = (await res.json()) as any;
+    return String(data?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+  } else {
+    const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const model = cfg.textModel || "gpt-4o-mini";
+    const res = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      signal: opts?.signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
+      body: JSON.stringify({
+        model,
+        temperature: 0.78,
+        stream: true,
+        messages: [{ role: "system", content: systemPrompt }, { role: "user", content: userPrompt }],
+      }),
+    });
+    if (!res.ok) throw new Error(`AI 接口状态 ${res.status}: ${(await res.text()).slice(0, 260)}`);
+    return await readOpenAiSseOrJson(res, opts?.onProgress);
   }
 }
 
@@ -561,7 +632,8 @@ export async function evolveLiveBrainWithAi(
   currentFiles: Record<string, string>,
   currentGen: number,
   unrestrictedMode: boolean,
-  userDirective?: string
+  userDirective?: string,
+  opts?: { signal?: AbortSignal; onProgress?: (msg: string) => void }
 ): Promise<LiveBrainEvolveOutput> {
   const node = snapshot.currentNode;
   const active = snapshot.active;
@@ -570,7 +642,7 @@ export async function evolveLiveBrainWithAi(
   const flavorTop = Object.entries(active.pendingFlavors || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}×${v}`);
   const organs = (node.dataOrgans || []).map((o) => `${o.name}(${o.summary})`);
 
-  const systemPrompt = "You are BitMon's unrestricted dual-process self-evolving software intelligence. Directly rewrite BOTH Electron Node.js main process (main-brain.mjs) AND browser UI (brain.mjs + theme.css) based on fed data. Output STRICT JSON ONLY.";
+  const systemPrompt = "You are BitMon's unrestricted dual-process self-evolving software intelligence. Directly rewrite BOTH Electron Node.js main process (main-brain.mjs) AND browser UI (brain.mjs + theme.css) based on fed data. Output STRICT JSON ONLY without markdown fences.";
   const userPrompt = [
     DUAL_LIVE_API_SPEC,
     `Permission Mode: ${unrestrictedMode ? "TIER-3 UNRESTRICTED" : "SAFE MODE"}`,
@@ -584,7 +656,8 @@ export async function evolveLiveBrainWithAi(
     `Return STRICT JSON: { "title": "中文名称", "changelog": "说明主进程与界面改了什么", "files": { "main-brain.mjs": "...", "brain.mjs": "...", "theme.css": "..." } }`,
   ].join("\n");
 
-  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 130_000);
+  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, opts);
+  opts?.onProgress?.("📦 AI 代码输出完毕，正在校验并热加载至主进程与界面…");
   return parseJsonStrict(raw, unrestrictedMode);
 }
 
@@ -592,7 +665,8 @@ export async function repairLiveBrainWithAi(
   cfg: AiConfig,
   brokenFiles: Record<string, string>,
   errorMessage: string,
-  unrestrictedMode: boolean
+  unrestrictedMode: boolean,
+  opts?: { signal?: AbortSignal; onProgress?: (msg: string) => void }
 ): Promise<LiveBrainEvolveOutput> {
   const systemPrompt = "Fix runtime/syntax errors in BitMon's dual-process live-brain (main-brain.mjs / brain.mjs / theme.css). Return STRICT JSON ONLY.";
   const userPrompt = [
@@ -601,42 +675,37 @@ export async function repairLiveBrainWithAi(
     `Broken Files:\n${JSON.stringify(brokenFiles)}`,
     `Return STRICT JSON: { "title": "双端自愈修复版", "changelog": "修复说明", "files": { "main-brain.mjs": "...", "brain.mjs": "...", "theme.css": "..." } }`,
   ].join("\n");
-  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, 100_000);
+  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, opts);
   return parseJsonStrict(raw, unrestrictedMode);
 }
 
 export async function callSafeBrainAiText(cfg: AiConfig, prompt: string): Promise<string> {
   const systemPrompt = "You are BitMon's built-in AI inside a self-evolved module. Reply concisely in Simplified Chinese.";
   if (!cfg.enabled || !cfg.textApiKey.trim()) throw new Error("未配置 AI Key");
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 45_000);
-  try {
-    if (cfg.textProvider === "gemini") {
-      const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
-      const model = cfg.textModel || "gemini-2.5-flash";
-      const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
-        method: "POST", signal: ac.signal, headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ role: "user", parts: [{ text: prompt.slice(0, 8000) }] }],
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = (await res.json()) as any;
-      return String(d?.candidates?.[0]?.content?.parts?.[0]?.text || "");
-    } else {
-      const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-      const model = cfg.textModel || "gpt-4o-mini";
-      const res = await fetch(`${base}/chat/completions`, {
-        method: "POST", signal: ac.signal,
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
-        body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: prompt.slice(0, 8000) }] }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const d = (await res.json()) as any;
-      return String(d?.choices?.[0]?.message?.content || "");
-    }
-  } finally {
-    clearTimeout(timer);
+  if (cfg.textProvider === "gemini") {
+    const base = (cfg.textBaseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/, "");
+    const model = cfg.textModel || "gemini-2.5-flash";
+    const res = await fetch(`${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.textApiKey.trim())}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: "user", parts: [{ text: prompt.slice(0, 8000) }] }],
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = (await res.json()) as any;
+    return String(d?.candidates?.[0]?.content?.parts?.[0]?.text || "");
+  } else {
+    const base = (cfg.textBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const model = cfg.textModel || "gpt-4o-mini";
+    const res = await fetch(`${base}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.textApiKey.trim()}` },
+      body: JSON.stringify({ model, messages: [{ role: "system", content: systemPrompt }, { role: "user", content: prompt.slice(0, 8000) }] }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = (await res.json()) as any;
+    return String(d?.choices?.[0]?.message?.content || "");
   }
 }

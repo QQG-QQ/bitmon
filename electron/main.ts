@@ -30,6 +30,7 @@ let mainWin: BrowserWindow | null = null;
 let currentMode: WindowMode = "pet";
 let engine: BitMonEngine;
 let liveBrain: LiveBrainManager;
+let brainAbortController: AbortController | null = null;
 
 function decodeBufferToRgba(buf: Buffer): { width: number; height: number; rgba: Uint8Array } {
   const img = nativeImage.createFromBuffer(buf);
@@ -288,31 +289,72 @@ app.whenReady().then(async () => {
     await mountMainBrainSafe(false);
     return liveBrain.getBundle();
   });
+  ipcMain.handle("bitmon:brain-cancel", () => {
+    if (brainAbortController) {
+      brainAbortController.abort();
+      brainAbortController = null;
+    }
+  });
   ipcMain.handle("bitmon:brain-evolve", async (_ev, userDirective?: string) => {
-    const snap = engine.snapshot();
-    const cur = liveBrain.getBundle();
-    const out = await evolveLiveBrainWithAi(
-      snap.aiConfig,
-      snap,
-      cur.files,
-      cur.manifest.currentGen,
-      cur.manifest.unrestrictedMode,
-      userDirective
-    );
-    const trigger = userDirective?.trim()
-      ? `灵感引导: ${userDirective.trim().slice(0, 48)}`
-      : `S${snap.currentNode.stage} ${snap.currentNode.speciesName} 数据自主进化`;
-    liveBrain.commitGeneration(out.title, out.changelog, trigger, out.files);
-    await mountMainBrainSafe(true);
-    return liveBrain.getBundle();
+    if (brainAbortController) brainAbortController.abort();
+    brainAbortController = new AbortController();
+    const sendProgress = (msg: string) => {
+      try { mainWin?.webContents.send("bitmon:brain-progress", msg); } catch { /* ignore */ }
+    };
+    try {
+      const snap = engine.snapshot();
+      const cur = liveBrain.getBundle();
+      const out = await evolveLiveBrainWithAi(
+        snap.aiConfig,
+        snap,
+        cur.files,
+        cur.manifest.currentGen,
+        cur.manifest.unrestrictedMode,
+        userDirective,
+        { signal: brainAbortController.signal, onProgress: sendProgress }
+      );
+      const trigger = userDirective?.trim()
+        ? `灵感引导: ${userDirective.trim().slice(0, 48)}`
+        : `S${snap.currentNode.stage} ${snap.currentNode.speciesName} 数据自主进化`;
+      liveBrain.commitGeneration(out.title, out.changelog, trigger, out.files);
+      await mountMainBrainSafe(true);
+      return liveBrain.getBundle();
+    } catch (err: any) {
+      if (err?.name === "AbortError") {
+        throw new Error("已手动取消本次自主进化");
+      }
+      throw err;
+    } finally {
+      brainAbortController = null;
+    }
   });
   ipcMain.handle("bitmon:brain-repair", async (_ev, brokenFiles: Record<string, string>, errMsg: string) => {
-    const snap = engine.snapshot();
-    const cur = liveBrain.getBundle();
-    const out = await repairLiveBrainWithAi(snap.aiConfig, brokenFiles, errMsg, cur.manifest.unrestrictedMode);
-    liveBrain.commitGeneration(out.title, out.changelog, "双端运行时崩溃 AI 自愈修复", out.files);
-    await mountMainBrainSafe(true);
-    return liveBrain.getBundle();
+    if (brainAbortController) brainAbortController.abort();
+    brainAbortController = new AbortController();
+    const sendProgress = (msg: string) => {
+      try { mainWin?.webContents.send("bitmon:brain-progress", msg); } catch { /* ignore */ }
+    };
+    try {
+      const snap = engine.snapshot();
+      const cur = liveBrain.getBundle();
+      const out = await repairLiveBrainWithAi(
+        snap.aiConfig,
+        brokenFiles,
+        errMsg,
+        cur.manifest.unrestrictedMode,
+        { signal: brainAbortController.signal, onProgress: sendProgress }
+      );
+      liveBrain.commitGeneration(out.title, out.changelog, "双端运行时崩溃 AI 自愈修复", out.files);
+      await mountMainBrainSafe(true);
+      return liveBrain.getBundle();
+    } catch (err: any) {
+      if (err?.name === "AbortError") {
+        throw new Error("已手动取消 AI 自愈修复");
+      }
+      throw err;
+    } finally {
+      brainAbortController = null;
+    }
   });
   ipcMain.handle("bitmon:brain-storage-get", (_ev, key: string) => {
     const all = liveBrain.getStorageAll();

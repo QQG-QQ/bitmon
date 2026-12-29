@@ -51,6 +51,12 @@ contextBridge.exposeInMainWorld("bitmonApi", {
   saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) =>
     ipcRenderer.invoke("bitmon:brain-save-manual", title, changelog, files),
   evolveLiveBrain: (userDirective?: string) => ipcRenderer.invoke("bitmon:brain-evolve", userDirective),
+  cancelLiveBrain: () => ipcRenderer.invoke("bitmon:brain-cancel"),
+  onLiveBrainProgress: (cb: (msg: string) => void) => {
+    const handler = (_ev: unknown, msg: string) => cb(msg);
+    ipcRenderer.on("bitmon:brain-progress", handler);
+    return () => ipcRenderer.removeListener("bitmon:brain-progress", handler);
+  },
   repairLiveBrain: (brokenFiles: Record<string, string>, errMsg: string) =>
     ipcRenderer.invoke("bitmon:brain-repair", brokenFiles, errMsg),
   liveBrainStorageGet: (key: string) => ipcRenderer.invoke("bitmon:brain-storage-get", key),

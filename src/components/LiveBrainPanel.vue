@@ -18,6 +18,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "evolve-brain", directive: string): void;
+  (e: "cancel-brain"): void;
   (e: "repair-brain"): void;
   (e: "rollback-brain", gen: number): void;
   (e: "toggle-auto", enabled: boolean): void;
@@ -133,7 +134,14 @@ function saveManualEdit() {
           :disabled="busy || !aiEnabled"
           @click="triggerEvolve"
         >
-          {{ busy ? "AI 双端改写与热重载中..." : "🧬 双端自主进化" }}
+          {{ busy ? "AI 生成中(无超时)..." : "🧬 双端自主进化" }}
+        </button>
+        <button
+          v-if="busy"
+          class="retro-btn cancel-btn"
+          @click="emit('cancel-brain')"
+        >
+          ⏹ 取消
         </button>
       </div>
       <div v-if="!aiEnabled" class="warn-tip">
@@ -221,6 +229,7 @@ function saveManualEdit() {
 .err-banner { background: #3b171b; border: 1px solid #f87171; color: #fecaca; border-radius: 5px; padding: 6px 8px; font-size: 11px; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .evolve-row { display: flex; gap: 6px; }
 .dir-input { flex: 1; background: #0a1019; color: #e2e8f0; border: 1px solid #2e405e; border-radius: 4px; padding: 6px 8px; font-size: 11px; font-family: inherit; }
+.cancel-btn { background: #4c1d24; border-color: #f87171; color: #fecaca; }
 .warn-tip { margin-top: 5px; font-size: 10px; color: #fbbf24; }
 .code-header { display: flex; justify-content: space-between; align-items: center; }
 .mini-btn { background: #172031; color: #cbd5e1; border: 1px solid #354766; border-radius: 3px; padding: 2px 8px; font-size: 10px; cursor: pointer; font-family: inherit; }
