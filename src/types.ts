@@ -355,6 +355,31 @@ export interface LiveBrainBundle {
   autoRolledBackFrom?: number | null;
 }
 
+export interface AppRuntimeInfo {
+  version: string;
+  userDataDir: string;
+  portableExePath: string | null;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  downloadUrl: string | null;
+  sha256Url: string | null;
+  sizeBytes: number;
+  releaseNotes: string;
+  htmlUrl: string;
+  canSelfReplace: boolean;
+  portableExePath: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "verifying" | "applying";
+  pct: number;
+  message: string;
+}
+
 export interface BitMonBridge {
   getSnapshot: () => Promise<GameSnapshot>;
   feedFilePath: (filePath: string) => Promise<FeedResponse>;
@@ -405,6 +430,13 @@ export interface BitMonBridge {
   liveBrainStorageSet: (key: string, val: unknown) => Promise<void>;
   liveBrainAiText: (prompt: string) => Promise<string>;
   liveBrainPickReadOnlyFile: () => Promise<{ name: string; ext: string; sizeBytes: number; text: string } | null>;
+  getAppInfo: () => Promise<AppRuntimeInfo>;
+  openExternalUrl: (url: string) => Promise<void>;
+  checkAppUpdate: () => Promise<UpdateCheckResult>;
+  applyAppUpdate: (info: UpdateCheckResult) => Promise<{ applied: boolean; stagedExePath: string; sha256: string }>;
+  onAppUpdateProgress: (cb: (ev: UpdateProgressEvent) => void) => () => void;
+  resetAllAppData: () => Promise<{ cancelled: boolean }>;
+  uninstallAppCompletely: () => Promise<{ cancelled: boolean }>;
   getPathForFile: (file: File) => string;
   setWindowMode: (mode: "pet" | "ring" | "panel") => Promise<void>;
   getWindowPos: () => Promise<{ x: number; y: number }>;

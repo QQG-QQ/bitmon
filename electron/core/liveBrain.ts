@@ -101,15 +101,18 @@ const RESTRICTED_PATTERNS = [/child_process/i, /process\.exit/i, /rmSync\s*\(/i,
 const nativeDynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<any>;
 
 export class LiveBrainManager {
-  private baseDir: string | null;
+  private rootDir: string | null;
+  private activeMonsterId = "default";
   private manifest: LiveBrainManifest;
-  private memFiles: Record<string, string> = {
-    "main-brain.mjs": SEED_MAIN_BRAIN_MJS,
-    "brain.mjs": SEED_BRAIN_MJS,
-    "theme.css": SEED_THEME_CSS,
-  };
-  private memSnapshots: Map<number, Record<string, string>> = new Map();
-  private memStorage: Record<string, unknown> = {};
+  private memScopes: Map<
+    string,
+    {
+      manifest: LiveBrainManifest;
+      files: Record<string, string>;
+      snapshots: Map<number, Record<string, string>>;
+      storage: Record<string, unknown>;
+    }
+  > = new Map();
   private autoRolledBackFrom: number | null = null;
 
   private mainCleanup: (() => void | Promise<void>) | null = null;
@@ -125,9 +128,19 @@ export class LiveBrainManager {
     childWindowCount: 0,
   };
 
-  constructor(userDataDir: string | null) {
-    this.baseDir = userDataDir ? path.join(userDataDir, "live-brain") : null;
-    this.manifest = this.bootstrap();
+  constructor(userDataDir: string | null, initialMonsterId = "default") {
+    this.rootDir = userDataDir ? path.join(userDataDir, "live-brain") : null;
+    this.activeMonsterId = sanitizeScopeId(initialMonsterId);
+    this.migrateLegacySingleScopeIfNeeded();
+    this.manifest = this.bootstrapScope(this.activeMonsterId);
+  }
+
+  private get baseDir(): string | null {
+    return this.rootDir ? path.join(this.rootDir, "monsters", this.activeMonsterId) : null;
+  }
+
+  private scopeDir(monsterId: string): string {
+    return path.join(this.rootDir!, "monsters", sanitizeScopeId(monsterId));
   }
 
   private get manifestPath(): string { return path.join(this.baseDir!, "manifest.json"); }
@@ -140,52 +153,105 @@ export class LiveBrainManager {
   private get storagePath(): string { return path.join(this.baseDir!, "storage.json"); }
   private snapDir(gen: number): string { return path.join(this.baseDir!, "snapshots", `gen_${gen}`); }
 
-  private bootstrap(): LiveBrainManifest {
-    const seedGen: LiveBrainGeneration = {
-      gen: 0,
-      id: "gen_0",
-      title: "Gen-0 双端活体基线",
-      changelog: "前后端双活体初始内核（main-brain.mjs + brain.mjs + theme.css），已解锁档位 3 完全体自主进化。",
-      triggerSummary: "出厂初始化",
-      files: ["main-brain.mjs", "brain.mjs", "theme.css"],
-      healthy: true,
-      createdAt: new Date().toISOString(),
+  getActiveMonsterId(): string {
+    return this.activeMonsterId;
+  }
+
+  private migrateLegacySingleScopeIfNeeded(): void {
+    if (!this.rootDir) return;
+    const legacyManifest = path.join(this.rootDir, "manifest.json");
+    const targetDir = this.scopeDir(this.activeMonsterId);
+    if (!fs.existsSync(legacyManifest) || fs.existsSync(path.join(targetDir, "manifest.json"))) return;
+    fs.mkdirSync(targetDir, { recursive: true });
+    for (const item of ["manifest.json", "storage.json", "current", "snapshots", "data"]) {
+      const src = path.join(this.rootDir, item);
+      const dst = path.join(targetDir, item);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        try { fs.renameSync(src, dst); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private makeSeedFiles(): Record<string, string> {
+    return {
+      "main-brain.mjs": SEED_MAIN_BRAIN_MJS,
+      "brain.mjs": SEED_BRAIN_MJS,
+      "theme.css": SEED_THEME_CSS,
     };
-    const defaultManifest: LiveBrainManifest = {
+  }
+
+  private makeDefaultManifest(): LiveBrainManifest {
+    return {
       currentGen: 0,
       lastHealthyGen: 0,
       bootingGen: null,
       autoEvolveOnMonsterEvolve: false,
       unrestrictedMode: true,
-      generations: [seedGen],
+      generations: [
+        {
+          gen: 0,
+          id: "gen_0",
+          title: "Gen-0 专属活体基线",
+          changelog: "该怪兽的独立双端活体初始内核，后续自主进化出的能力仅归该怪兽血脉独享。",
+          triggerSummary: "出厂初始化",
+          files: ["main-brain.mjs", "brain.mjs", "theme.css"],
+          healthy: true,
+          createdAt: new Date().toISOString(),
+        },
+      ],
     };
+  }
 
-    if (!this.baseDir) {
-      this.memSnapshots.set(0, { ...this.memFiles });
-      return defaultManifest;
+  private ensureMemScope(monsterId: string) {
+    const id = sanitizeScopeId(monsterId);
+    let sc = this.memScopes.get(id);
+    if (!sc) {
+      const files = this.makeSeedFiles();
+      const snapshots = new Map<number, Record<string, string>>();
+      snapshots.set(0, { ...files });
+      sc = { manifest: this.makeDefaultManifest(), files, snapshots, storage: {} };
+      this.memScopes.set(id, sc);
+    }
+    return sc;
+  }
+
+  private bootstrapScope(monsterId: string): LiveBrainManifest {
+    const id = sanitizeScopeId(monsterId);
+    this.activeMonsterId = id;
+    if (!this.rootDir) {
+      return this.ensureMemScope(id).manifest;
     }
 
-    fs.mkdirSync(this.currentDir, { recursive: true });
-    fs.mkdirSync(this.snapDir(0), { recursive: true });
-    fs.mkdirSync(this.dataDir, { recursive: true });
+    const dir = this.scopeDir(id);
+    const curDir = path.join(dir, "current");
+    const s0Dir = path.join(dir, "snapshots", "gen_0");
+    const dDir = path.join(dir, "data");
+    const mPath = path.join(dir, "manifest.json");
+    fs.mkdirSync(curDir, { recursive: true });
+    fs.mkdirSync(s0Dir, { recursive: true });
+    fs.mkdirSync(dDir, { recursive: true });
 
-    if (!fs.existsSync(this.manifestPath)) {
-      this.writeFilesToDir(this.currentDir, this.memFiles);
-      this.writeFilesToDir(this.snapDir(0), this.memFiles);
-      this.saveManifest(defaultManifest);
-      return defaultManifest;
+    if (!fs.existsSync(mPath)) {
+      const seed = this.makeSeedFiles();
+      const def = this.makeDefaultManifest();
+      this.writeFilesToDir(curDir, seed);
+      this.writeFilesToDir(s0Dir, seed);
+      this.saveManifest(def);
+      return def;
     }
 
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.manifestPath, "utf8")) as LiveBrainManifest;
+      const parsed = JSON.parse(fs.readFileSync(mPath, "utf8")) as LiveBrainManifest;
       if (typeof parsed.unrestrictedMode !== "boolean") parsed.unrestrictedMode = true;
-      if (!Array.isArray(parsed.generations) || parsed.generations.length === 0) parsed.generations = [seedGen];
+      if (!Array.isArray(parsed.generations) || parsed.generations.length === 0) {
+        parsed.generations = this.makeDefaultManifest().generations;
+      }
       if (parsed.bootingGen !== null && parsed.bootingGen !== undefined) {
         const failedGen = parsed.bootingGen;
         const safeGen = parsed.lastHealthyGen ?? 0;
         const safeFiles = this.readSnapshotFiles(safeGen);
         if (safeFiles) {
-          this.writeFilesToDir(this.currentDir, safeFiles);
+          this.writeFilesToDir(curDir, safeFiles);
           parsed.currentGen = safeGen;
           parsed.bootingGen = null;
           this.autoRolledBackFrom = failedGen;
@@ -194,23 +260,126 @@ export class LiveBrainManager {
           this.saveManifest(parsed);
         }
       }
-      const cur = this.readDirFiles(this.currentDir);
+      const cur = this.readDirFiles(curDir);
       if (!cur["main-brain.mjs"]) {
         cur["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
-        this.writeFilesToDir(this.currentDir, cur);
+        this.writeFilesToDir(curDir, cur);
       }
       return parsed;
     } catch {
-      this.writeFilesToDir(this.currentDir, this.memFiles);
-      this.writeFilesToDir(this.snapDir(0), this.memFiles);
-      this.saveManifest(defaultManifest);
-      return defaultManifest;
+      const seed = this.makeSeedFiles();
+      const def = this.makeDefaultManifest();
+      this.writeFilesToDir(curDir, seed);
+      this.writeFilesToDir(s0Dir, seed);
+      this.saveManifest(def);
+      return def;
     }
+  }
+
+  setActiveMonster(monsterId: string): LiveBrainBundle {
+    const clean = sanitizeScopeId(monsterId);
+    if (clean !== this.activeMonsterId) {
+      this.manifest = this.bootstrapScope(clean);
+    }
+    return this.getBundle();
+  }
+
+  inheritFromParent(parentMonsterId: string, childMonsterId: string, parentName = "父形态"): void {
+    const pId = sanitizeScopeId(parentMonsterId);
+    const cId = sanitizeScopeId(childMonsterId);
+    if (pId === cId) return;
+
+    if (!this.rootDir) {
+      const pSc = this.ensureMemScope(pId);
+      const childFiles = { ...pSc.files };
+      const snapshots = new Map<number, Record<string, string>>();
+      snapshots.set(0, { ...childFiles });
+      const inheritedManifest: LiveBrainManifest = {
+        currentGen: 0,
+        lastHealthyGen: 0,
+        bootingGen: null,
+        autoEvolveOnMonsterEvolve: pSc.manifest.autoEvolveOnMonsterEvolve,
+        unrestrictedMode: pSc.manifest.unrestrictedMode,
+        generations: [
+          {
+            gen: 0,
+            id: "gen_0",
+            title: pSc.manifest.currentGen > 0 ? `Gen-0 继承自【${parentName}】` : "Gen-0 专属活体基线",
+            changelog:
+              pSc.manifest.currentGen > 0
+                ? `完整继承父形态（Gen-${pSc.manifest.currentGen}）自主演变出的全部软件能力，且与其他怪兽完全隔离。`
+                : "该怪兽的独立双端活体初始内核，后续自主进化出的能力仅归该怪兽血脉独享。",
+            triggerSummary: `血脉继承 (${parentName})`,
+            files: Object.keys(childFiles),
+            healthy: true,
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      };
+      this.memScopes.set(cId, {
+        manifest: inheritedManifest,
+        files: childFiles,
+        snapshots,
+        storage: { ...pSc.storage },
+      });
+      return;
+    }
+
+    const pDir = this.scopeDir(pId);
+    const cDir = this.scopeDir(cId);
+    if (fs.existsSync(path.join(cDir, "manifest.json"))) return;
+    const pCurDir = path.join(pDir, "current");
+    const parentFiles = fs.existsSync(pCurDir) ? this.readDirFiles(pCurDir) : this.makeSeedFiles();
+    if (!parentFiles["main-brain.mjs"]) parentFiles["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
+    if (!parentFiles["brain.mjs"]) parentFiles["brain.mjs"] = SEED_BRAIN_MJS;
+    if (parentFiles["theme.css"] === undefined) parentFiles["theme.css"] = SEED_THEME_CSS;
+
+    let parentManifest: LiveBrainManifest | null = null;
+    try {
+      const pmPath = path.join(pDir, "manifest.json");
+      if (fs.existsSync(pmPath)) parentManifest = JSON.parse(fs.readFileSync(pmPath, "utf8"));
+    } catch { /* ignore */ }
+
+    const inheritedGen = parentManifest?.currentGen ?? 0;
+    const childManifest: LiveBrainManifest = {
+      currentGen: 0,
+      lastHealthyGen: 0,
+      bootingGen: null,
+      autoEvolveOnMonsterEvolve: parentManifest?.autoEvolveOnMonsterEvolve ?? false,
+      unrestrictedMode: parentManifest?.unrestrictedMode ?? true,
+      generations: [
+        {
+          gen: 0,
+          id: "gen_0",
+          title: inheritedGen > 0 ? `Gen-0 继承自【${parentName}】` : "Gen-0 专属活体基线",
+          changelog:
+            inheritedGen > 0
+              ? `完整继承父形态（Gen-${inheritedGen}）自主演变出的全部软件能力，且与其他怪兽完全隔离。`
+              : "该怪兽的独立双端活体初始内核，后续自主进化出的能力仅归该怪兽血脉独享。",
+          triggerSummary: `血脉继承 (${parentName})`,
+          files: Object.keys(parentFiles),
+          healthy: true,
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    fs.mkdirSync(path.join(cDir, "data"), { recursive: true });
+    this.writeFilesToDir(path.join(cDir, "current"), parentFiles);
+    this.writeFilesToDir(path.join(cDir, "snapshots", "gen_0"), parentFiles);
+    const pStore = path.join(pDir, "storage.json");
+    if (fs.existsSync(pStore)) {
+      try { fs.copyFileSync(pStore, path.join(cDir, "storage.json")); } catch { /* ignore */ }
+    }
+    fs.writeFileSync(path.join(cDir, "manifest.json"), JSON.stringify(childManifest, null, 2), "utf8");
   }
 
   private saveManifest(m: LiveBrainManifest): void {
     this.manifest = m;
-    if (!this.baseDir) return;
+    if (!this.baseDir) {
+      this.ensureMemScope(this.activeMonsterId).manifest = m;
+      return;
+    }
     fs.mkdirSync(this.baseDir, { recursive: true });
     const tmp = `${this.manifestPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(m, null, 2), "utf8");
@@ -241,7 +410,7 @@ export class LiveBrainManager {
 
   private readSnapshotFiles(gen: number): Record<string, string> | null {
     if (!this.baseDir) {
-      const hit = this.memSnapshots.get(gen);
+      const hit = this.ensureMemScope(this.activeMonsterId).snapshots.get(gen);
       return hit ? { ...hit } : null;
     }
     const dir = this.snapDir(gen);
@@ -251,7 +420,9 @@ export class LiveBrainManager {
   }
 
   getBundle(): LiveBrainBundle {
-    const files = this.baseDir ? this.readDirFiles(this.currentDir) : { ...this.memFiles };
+    const files = this.baseDir
+      ? this.readDirFiles(this.currentDir)
+      : { ...this.ensureMemScope(this.activeMonsterId).files };
     if (!files["main-brain.mjs"]) files["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
     if (!files["brain.mjs"]) files["brain.mjs"] = SEED_BRAIN_MJS;
     if (files["theme.css"] === undefined) files["theme.css"] = SEED_THEME_CSS;
@@ -300,8 +471,9 @@ export class LiveBrainManager {
       this.writeFilesToDir(this.snapDir(nextGen), sanitized);
       this.writeFilesToDir(this.currentDir, sanitized);
     } else {
-      this.memSnapshots.set(nextGen, { ...sanitized });
-      this.memFiles = { ...sanitized };
+      const sc = this.ensureMemScope(this.activeMonsterId);
+      sc.snapshots.set(nextGen, { ...sanitized });
+      sc.files = { ...sanitized };
     }
     const rec: LiveBrainGeneration = {
       gen: nextGen,
@@ -328,7 +500,7 @@ export class LiveBrainManager {
     if (!snap) throw new Error(`未找到世代快照 Gen-${targetGen}`);
     if (!snap["main-brain.mjs"]) snap["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
     if (this.baseDir) this.writeFilesToDir(this.currentDir, snap);
-    else this.memFiles = { ...snap };
+    else this.ensureMemScope(this.activeMonsterId).files = { ...snap };
     this.manifest.currentGen = targetGen;
     this.manifest.lastHealthyGen = targetGen;
     this.manifest.bootingGen = null;
@@ -355,7 +527,9 @@ export class LiveBrainManager {
   async mountMainBrain(engine: BitMonEngine, electronMod: any, getMainWindow: () => any): Promise<LiveBrainMainStatus> {
     await this.unmountMainBrain();
     const gen = this.manifest.currentGen;
-    const files = this.baseDir ? this.readDirFiles(this.currentDir) : { ...this.memFiles };
+    const files = this.baseDir
+      ? this.readDirFiles(this.currentDir)
+      : { ...this.ensureMemScope(this.activeMonsterId).files };
     const entryCode = files["main-brain.mjs"] || SEED_MAIN_BRAIN_MJS;
 
     const host: MainBrainHost = {
@@ -383,7 +557,7 @@ export class LiveBrainManager {
         }
         return win;
       },
-      log: (msg: string) => console.log(`[live-brain Gen-${gen}] ${msg}`),
+      log: (msg: string) => console.log(`[live-brain:${this.activeMonsterId} Gen-${gen}] ${msg}`),
     };
 
     try {
@@ -391,7 +565,7 @@ export class LiveBrainManager {
       if (this.baseDir) {
         const entryPath = path.join(this.currentDir, "main-brain.mjs");
         if (!fs.existsSync(entryPath)) fs.writeFileSync(entryPath, entryCode, "utf8");
-        mod = await nativeDynamicImport(`${pathToFileURL(entryPath).href}?gen=${gen}&t=${Date.now()}`);
+        mod = await nativeDynamicImport(`${pathToFileURL(entryPath).href}?m=${this.activeMonsterId}&gen=${gen}&t=${Date.now()}`);
       } else {
         mod = await nativeDynamicImport(`data:text/javascript;base64,${Buffer.from(entryCode, "utf8").toString("base64")}`);
       }
@@ -429,7 +603,7 @@ export class LiveBrainManager {
   }
 
   getStorageAll(): Record<string, unknown> {
-    if (!this.baseDir) return { ...this.memStorage };
+    if (!this.baseDir) return { ...this.ensureMemScope(this.activeMonsterId).storage };
     try {
       if (fs.existsSync(this.storagePath)) return JSON.parse(fs.readFileSync(this.storagePath, "utf8"));
     } catch { /* ignore */ }
@@ -441,10 +615,18 @@ export class LiveBrainManager {
     if (!safeKey) return;
     const all = this.getStorageAll();
     all[safeKey] = value;
-    if (!this.baseDir) { this.memStorage = all; return; }
+    if (!this.baseDir) {
+      this.ensureMemScope(this.activeMonsterId).storage = all;
+      return;
+    }
     fs.mkdirSync(this.baseDir, { recursive: true });
     fs.writeFileSync(this.storagePath, JSON.stringify(all), "utf8");
   }
+}
+
+function sanitizeScopeId(id: string): string {
+  const s = String(id || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  return s || "default";
 }
 
 export function validateLiveBrainFiles(files: Record<string, string>, unrestrictedMode = true): Record<string, string> {
@@ -471,6 +653,19 @@ export function validateLiveBrainFiles(files: Record<string, string>, unrestrict
   }
   if (!/export\s+(async\s+)?function\s+mount\b|export\s+const\s+mount\b|export\s+default\b/.test(out["brain.mjs"])) {
     throw new Error("brain.mjs 必须导出 mount(ctx) 函数");
+  }
+  // Verify every relative import (./foo.mjs) inside renderer JS files exists in files
+  const relImportRe = /(?:from\s+|import\s*\(\s*)["']\.\/([^"']+\.(?:mjs|js))["']/g;
+  for (const [fname, content] of Object.entries(out)) {
+    if (!/\.(mjs|js)$/.test(fname) || fname === "main-brain.mjs") continue;
+    let m: RegExpExecArray | null;
+    relImportRe.lastIndex = 0;
+    while ((m = relImportRe.exec(content)) !== null) {
+      const target = m[1].replace(/^\.\//, "");
+      if (!out[target]) {
+        throw new Error(`模块 ${fname} 引用了 ./${target}，但 files 中缺少该文件`);
+      }
+    }
   }
   return out;
 }

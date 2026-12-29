@@ -113,25 +113,38 @@ async function importMultiFileBrain(files: Record<string, string>): Promise<any>
   const urlMap = new Map<string, string>();
   const jsNames = Object.keys(files).filter((n) => /\.(mjs|js)$/.test(n) && n !== "brain.mjs" && n !== "main-brain.mjs");
 
-  for (const name of jsNames) {
-    const blob = new Blob([files[name]], { type: "text/javascript" });
+  const resolveModule = (name: string, stack = new Set<string>()): string => {
+    if (urlMap.has(name)) return urlMap.get(name)!;
+    if (stack.has(name)) {
+      throw new Error(`活体模块存在循环引用: ${name}`);
+    }
+    stack.add(name);
+    let code = files[name] || "";
+    const dir = name.includes("/") ? name.slice(0, name.lastIndexOf("/") + 1) : "";
+    code = code.replace(
+      /(from\s+|import\s*\(\s*)(["'])\.\/([^"']+\.(?:mjs|js))\2/g,
+      (_full, prefix, quote, rel) => {
+        const clean = rel.replace(/^\.\//, "");
+        const target = files[dir + clean] ? dir + clean : files[clean] ? clean : null;
+        if (!target) {
+          throw new Error(`模块 ${name} 引用了不存在的文件 ./${clean}`);
+        }
+        const depUrl = resolveModule(target, new Set(stack));
+        return `${prefix}${quote}${depUrl}${quote}`;
+      }
+    );
+    const blob = new Blob([code], { type: "text/javascript" });
     const url = URL.createObjectURL(blob);
     urlMap.set(name, url);
     activeBlobUrls.push(url);
+    return url;
+  };
+
+  for (const name of jsNames) {
+    resolveModule(name);
   }
 
-  let entryCode = files["brain.mjs"] || "";
-  for (const [name, blobUrl] of urlMap.entries()) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    entryCode = entryCode.replace(
-      new RegExp(`(["'])\\.\\/${escaped}\\1`, "g"),
-      `$1${blobUrl}$1`
-    );
-  }
-
-  const entryBlob = new Blob([entryCode], { type: "text/javascript" });
-  const entryUrl = URL.createObjectURL(entryBlob);
-  activeBlobUrls.push(entryUrl);
+  const entryUrl = resolveModule("brain.mjs");
   return import(/* @vite-ignore */ entryUrl);
 }
 

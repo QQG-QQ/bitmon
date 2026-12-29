@@ -63,6 +63,17 @@ contextBridge.exposeInMainWorld("bitmonApi", {
   liveBrainStorageSet: (key: string, val: unknown) => ipcRenderer.invoke("bitmon:brain-storage-set", key, val),
   liveBrainAiText: (prompt: string) => ipcRenderer.invoke("bitmon:brain-ai-text", prompt),
   liveBrainPickReadOnlyFile: () => ipcRenderer.invoke("bitmon:brain-pick-ro-file"),
+  getAppInfo: () => ipcRenderer.invoke("bitmon:app-info"),
+  openExternalUrl: (url: string) => ipcRenderer.invoke("bitmon:open-external", url),
+  checkAppUpdate: () => ipcRenderer.invoke("bitmon:update-check"),
+  applyAppUpdate: (info: unknown) => ipcRenderer.invoke("bitmon:update-apply", info),
+  onAppUpdateProgress: (cb: (ev: any) => void) => {
+    const handler = (_ev: unknown, data: any) => cb(data);
+    ipcRenderer.on("bitmon:update-progress", handler);
+    return () => ipcRenderer.removeListener("bitmon:update-progress", handler);
+  },
+  resetAllAppData: () => ipcRenderer.invoke("bitmon:reset-all-data"),
+  uninstallAppCompletely: () => ipcRenderer.invoke("bitmon:uninstall-app"),
   getPathForFile: (file: File) => {
     try {
       const p = webUtils.getPathForFile(file);

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
-import { AiConfig } from "../types";
+import { onBeforeUnmount, onMounted, computed, reactive, ref, watch } from "vue";
+import { AiConfig, AppRuntimeInfo, UpdateCheckResult, UpdateProgressEvent } from "../types";
 
 const props = defineProps<{
   config: AiConfig;
@@ -226,6 +226,83 @@ function submit() {
   savedTip.value = "已保存（文本与生图配置同步生效）！";
   setTimeout(() => (savedTip.value = ""), 2200);
 }
+
+const appInfo = ref<AppRuntimeInfo | null>(null);
+const updateInfo = ref<UpdateCheckResult | null>(null);
+const updateBusy = ref(false);
+const updateMsg = ref("");
+const updatePct = ref(0);
+let unsubUpdateProg: (() => void) | null = null;
+
+onMounted(async () => {
+  try {
+    appInfo.value = await window.bitmonApi.getAppInfo();
+  } catch { /* ignore */ }
+  unsubUpdateProg = window.bitmonApi.onAppUpdateProgress((ev: UpdateProgressEvent) => {
+    updatePct.value = ev.pct || 0;
+    updateMsg.value = ev.message || "";
+  });
+});
+
+onBeforeUnmount(() => {
+  unsubUpdateProg?.();
+});
+
+async function checkUpdateNow() {
+  if (updateBusy.value) return;
+  updateBusy.value = true;
+  updateMsg.value = "正在连接 GitHub Releases 检查最新版本…";
+  try {
+    const res = await window.bitmonApi.checkAppUpdate();
+    updateInfo.value = res;
+    if (res.hasUpdate) {
+      updateMsg.value = `🎉 发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）！`;
+    } else {
+      updateMsg.value = `✅ 当前已是最新版本（v${res.currentVersion}）`;
+    }
+  } catch (err: any) {
+    updateMsg.value = `❌ 检查更新失败：${err?.message || err}`;
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function applyUpdateNow() {
+  if (!updateInfo.value || !updateInfo.value.hasUpdate || updateBusy.value) return;
+  updateBusy.value = true;
+  updatePct.value = 1;
+  try {
+    const res = await window.bitmonApi.applyAppUpdate(updateInfo.value);
+    if (!res.applied) {
+      updateMsg.value = `✅ 已下载并校验 SHA-256，已打开文件位置：${res.stagedExePath}`;
+    }
+  } catch (err: any) {
+    updateMsg.value = `❌ 更新失败：${err?.message || err}`;
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+function openReleasesPage() {
+  const url = updateInfo.value?.htmlUrl || "https://github.com/QQG-QQ/bitmon/releases";
+  void window.bitmonApi.openExternalUrl(url);
+}
+
+async function handleResetAllData() {
+  try {
+    await window.bitmonApi.resetAllAppData();
+  } catch (err: any) {
+    updateMsg.value = `❌ 重置失败：${err?.message || err}`;
+  }
+}
+
+async function handleUninstallApp() {
+  try {
+    await window.bitmonApi.uninstallAppCompletely();
+  } catch (err: any) {
+    updateMsg.value = `❌ 卸载失败：${err?.message || err}`;
+  }
+}
 </script>
 
 <template>
@@ -358,6 +435,47 @@ function submit() {
     <div class="save-bar">
       <span class="saved-tip">{{ savedTip }}</span>
       <button class="retro-btn primary" @click="submit">保存 AI 配置</button>
+    </div>
+
+    <div class="card">
+      <div class="card-head-row">
+        <strong style="color: var(--accent-cyan); font-size: 11px;">
+          🔄 软件检查与一键更新（当前 v{{ appInfo?.version || "0.4.2" }}）
+        </strong>
+        <div class="btn-group">
+          <button class="retro-btn" :disabled="updateBusy" @click="checkUpdateNow">
+            {{ updateBusy ? "处理中..." : "检查更新" }}
+          </button>
+          <button class="retro-btn" @click="openReleasesPage">发布页</button>
+        </div>
+      </div>
+      <div v-if="updateMsg" class="test-msg" style="margin-top: 6px;">{{ updateMsg }}</div>
+      <div v-if="updateBusy && updatePct > 0" class="upd-bar">
+        <div class="upd-fill" :style="{ width: `${updatePct}%` }"></div>
+      </div>
+      <div v-if="updateInfo && updateInfo.hasUpdate" class="upd-box">
+        <div class="upd-meta">
+          <span>最新版：<b>v{{ updateInfo.latestVersion }}</b></span>
+          <span v-if="updateInfo.sizeBytes > 0">体积：{{ (updateInfo.sizeBytes / (1024 * 1024)).toFixed(1) }} MB</span>
+        </div>
+        <button class="retro-btn primary" :disabled="updateBusy" @click="applyUpdateNow">
+          {{ updateInfo.canSelfReplace ? "⬇ 一键下载、校验并覆盖重启更新（保留全部存档与活体能力）" : "⬇ 下载最新版程序并打开所在目录" }}
+        </button>
+      </div>
+    </div>
+
+    <div class="card danger-card">
+      <div style="color: #fca5a5; font-size: 11px; font-weight: 700; margin-bottom: 4px;">
+        ⚠️ 数据重置与彻底卸载
+      </div>
+      <div class="path-info" v-if="appInfo">
+        <div>数据目录：{{ appInfo.userDataDir }}</div>
+        <div v-if="appInfo.portableExePath">程序本体：{{ appInfo.portableExePath }}</div>
+      </div>
+      <div class="danger-btns">
+        <button class="retro-btn" @click="handleResetAllData">🔄 清空全部数据并重置</button>
+        <button class="retro-btn danger-btn" @click="handleUninstallApp">🗑 彻底卸载（清空全部数据 + 删除程序）</button>
+      </div>
     </div>
   </div>
 </template>
@@ -540,4 +658,16 @@ function submit() {
   color: #4ade80;
   font-size: 11px;
 }
+
+.card-head-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.btn-group { display: flex; gap: 5px; }
+.upd-bar { height: 7px; background: #0a1019; border: 1px solid #2d3e59; border-radius: 3px; overflow: hidden; margin-top: 6px; }
+.upd-fill { height: 100%; background: #4ade80; transition: width 0.25s ease; }
+.upd-box { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.upd-meta { display: flex; gap: 12px; font-size: 11px; color: #cbd5e1; }
+.danger-card { border-color: #7f1d1d; background: rgba(45, 16, 20, 0.72); }
+.path-info { font-size: 10px; color: #94a3b8; line-height: 1.45; margin-bottom: 7px; word-break: break-all; }
+.danger-btns { display: flex; flex-wrap: wrap; gap: 6px; }
+.danger-btn { background: #7f1d1d; border-color: #f87171; color: #fee2e2; }
+.danger-btn:hover { background: #991b1b; }
 </style>

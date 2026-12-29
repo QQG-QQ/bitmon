@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as electronMod from "electron";
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, screen, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, net, screen, session, shell } from "electron";
 import { fetchAvailableModels, testTextConnection } from "./core/ai";
 import { BitMonEngine } from "./core/engine";
 import { callSafeBrainAiText, evolveLiveBrainWithAi, LiveBrainManager, repairLiveBrainWithAi } from "./core/liveBrain";
+import { checkGithubUpdate, downloadAndVerifyUpdate, getPortableExePath, isSafeBitmonUserDataDir, spawnWindowsFullUninstall, spawnWindowsSelfReplace, UpdateCheckResult } from "./core/updater";
 import {
   analyzeDocOrCode,
   computeProficiencies,
@@ -166,7 +167,7 @@ async function mountMainBrainSafe(allowAiRepair: boolean): Promise<void> {
 app.whenReady().then(async () => {
   const dbPath = path.join(app.getPath("userData"), "bitmon-data.json");
   engine = new BitMonEngine(dbPath, decodeBufferToRgba, rasterizeSvgInWindow);
-  liveBrain = new LiveBrainManager(app.getPath("userData"));
+  liveBrain = new LiveBrainManager(app.getPath("userData"), engine.snapshot().currentNode.id);
   await mountMainBrainSafe(false);
 
   ipcMain.handle("bitmon:snapshot", () => engine.snapshot());
@@ -192,10 +193,27 @@ app.whenReady().then(async () => {
     if (res.canceled || res.filePaths.length === 0) return null;
     return engine.feedFilePath(res.filePaths[0]);
   });
-  ipcMain.handle("bitmon:evolve", () => engine.triggerEvolution());
-  ipcMain.handle("bitmon:devolve", (_ev, targetId: string) => engine.devolveToNode(targetId));
+  ipcMain.handle("bitmon:evolve", async () => {
+    const prevNode = engine.snapshot().currentNode;
+    const res = await engine.triggerEvolution();
+    liveBrain.inheritFromParent(prevNode.id, res.newNode.id, prevNode.speciesName);
+    liveBrain.setActiveMonster(res.newNode.id);
+    await mountMainBrainSafe(false);
+    return res;
+  });
+  ipcMain.handle("bitmon:devolve", async (_ev, targetId: string) => {
+    const snap = engine.devolveToNode(targetId);
+    liveBrain.setActiveMonster(snap.currentNode.id);
+    await mountMainBrainSafe(false);
+    return snap;
+  });
   ipcMain.handle("bitmon:reskin", (_ev, nodeId: string) => engine.reskinNodeWithAi(nodeId));
-  ipcMain.handle("bitmon:new-egg", () => engine.spawnNewEgg());
+  ipcMain.handle("bitmon:new-egg", async () => {
+    const snap = engine.spawnNewEgg();
+    liveBrain.setActiveMonster(snap.currentNode.id);
+    await mountMainBrainSafe(false);
+    return snap;
+  });
   ipcMain.handle("bitmon:save-ai", (_ev, cfg: AiConfig) => engine.saveAiConfig(cfg));
   ipcMain.handle("bitmon:test-ai", (_ev, cfg: AiConfig) => testTextConnection(cfg));
   ipcMain.handle("bitmon:list-models", (_ev, cfg: AiConfig) => fetchAvailableModels(cfg));
@@ -271,7 +289,10 @@ app.whenReady().then(async () => {
     engine.stepP2pHostBattle(sessionId, hostAction, guestAction)
   );
   ipcMain.handle("bitmon:p2p-settle", (_ev, req: any) => engine.settleP2pBattle(req));
-  ipcMain.handle("bitmon:brain-get", () => liveBrain.getBundle());
+  ipcMain.handle("bitmon:brain-get", () => {
+    liveBrain.setActiveMonster(engine.snapshot().currentNode.id);
+    return liveBrain.getBundle();
+  });
   ipcMain.handle("bitmon:brain-mark-booting", (_ev, gen: number) => liveBrain.markBooting(gen));
   ipcMain.handle("bitmon:brain-mark-healthy", (_ev, gen: number) => liveBrain.markHealthy(gen));
   ipcMain.handle("bitmon:brain-set-auto", (_ev, enabled: boolean) => liveBrain.setAutoEvolve(enabled));
@@ -391,6 +412,105 @@ app.whenReady().then(async () => {
     } finally {
       fs.closeSync(fd);
     }
+  });
+
+  ipcMain.handle("bitmon:app-info", () => ({
+    version: app.getVersion(),
+    userDataDir: app.getPath("userData"),
+    portableExePath: getPortableExePath(),
+  }));
+
+  ipcMain.handle("bitmon:open-external", (_ev, url: string) => {
+    if (typeof url === "string" && /^https:\/\/github\.com\//i.test(url)) {
+      return shell.openExternal(url);
+    }
+    return undefined;
+  });
+
+  ipcMain.handle("bitmon:update-check", async () => {
+    const fetchFn = (net && typeof net.fetch === "function" ? net.fetch.bind(net) : fetch) as typeof fetch;
+    return checkGithubUpdate(app.getVersion(), fetchFn);
+  });
+
+  ipcMain.handle("bitmon:update-apply", async (_ev, info: UpdateCheckResult) => {
+    const fetchFn = (net && typeof net.fetch === "function" ? net.fetch.bind(net) : fetch) as typeof fetch;
+    const sendProg = (ev: any) => {
+      try { mainWin?.webContents.send("bitmon:update-progress", ev); } catch { /* ignore */ }
+    };
+    const { stagedExePath, sha256 } = await downloadAndVerifyUpdate(info, fetchFn, sendProg);
+    const targetExe = getPortableExePath();
+    if (process.platform === "win32" && targetExe) {
+      sendProg({ stage: "applying", pct: 100, message: "校验通过！正在关闭当前版本并替换为新版重启…" });
+      await liveBrain.unmountMainBrain();
+      spawnWindowsSelfReplace(stagedExePath, targetExe);
+      setTimeout(() => app.exit(0), 250);
+      return { applied: true, stagedExePath, sha256 };
+    }
+    shell.showItemInFolder(stagedExePath);
+    return { applied: false, stagedExePath, sha256 };
+  });
+
+  ipcMain.handle("bitmon:reset-all-data", async () => {
+    const userDataDir = app.getPath("userData");
+    const ret = await dialog.showMessageBox(mainWin!, {
+      type: "warning",
+      buttons: ["取消", "确认清空并重置"],
+      defaultId: 0,
+      cancelId: 0,
+      title: "清空全部数据并重置 BitMon",
+      message: "确定要清空所有怪兽存档、进化图谱、AI 配置与活体源码吗？",
+      detail: `将清理目录：${userDataDir}
+清空后程序将自动重启并恢复出厂初始比特蛋，此操作不可撤销。`,
+    });
+    if (ret.response !== 1) return { cancelled: true };
+
+    await liveBrain.unmountMainBrain();
+    try { await session.defaultSession.clearStorageData(); } catch { /* ignore */ }
+    try { await session.defaultSession.clearCache(); } catch { /* ignore */ }
+
+    const dbFile = path.join(userDataDir, "bitmon-data.json");
+    const brainDir = path.join(userDataDir, "live-brain");
+    try { if (fs.existsSync(dbFile)) fs.unlinkSync(dbFile); } catch { /* ignore */ }
+    try { if (fs.existsSync(brainDir)) fs.rmSync(brainDir, { recursive: true, force: true }); } catch { /* ignore */ }
+
+    app.relaunch();
+    app.exit(0);
+    return { cancelled: false };
+  });
+
+  ipcMain.handle("bitmon:uninstall-app", async () => {
+    const userDataDir = app.getPath("userData");
+    const portableExe = getPortableExePath();
+    if (!isSafeBitmonUserDataDir(userDataDir)) {
+      throw new Error(`数据目录安全校验失败: ${userDataDir}`);
+    }
+    const detailLines = [
+      `1. 彻底删除程序全部数据与缓存目录：
+   ${userDataDir}`,
+      portableExe
+        ? `2. 删除当前便携程序本体：
+   ${portableExe}`
+        : `2. 当前为开发/解压运行模式，仅清理数据目录，请手动删除程序文件夹。`,
+      "\n此操作不可恢复，确定要彻底卸载 BitMon 吗？",
+    ];
+    const ret = await dialog.showMessageBox(mainWin!, {
+      type: "warning",
+      buttons: ["取消", "彻底卸载并清除所有数据"],
+      defaultId: 0,
+      cancelId: 0,
+      title: "彻底卸载 BitMon",
+      message: "即将彻底卸载 BitMon 并清除本机全部数据",
+      detail: detailLines.join("\n"),
+    });
+    if (ret.response !== 1) return { cancelled: true };
+
+    await liveBrain.unmountMainBrain();
+    try { await session.defaultSession.clearStorageData(); } catch { /* ignore */ }
+    try { await session.defaultSession.clearCache(); } catch { /* ignore */ }
+
+    spawnWindowsFullUninstall(userDataDir, portableExe);
+    setTimeout(() => app.exit(0), 200);
+    return { cancelled: false };
   });
 
   ipcMain.handle("win:set-mode", (_ev, mode: WindowMode) => setWindowMode(mode));

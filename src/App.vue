@@ -30,6 +30,7 @@ const activeTab = ref<string>("gene");
 const brainBundle = ref<LiveBrainBundle | null>(null);
 const brainBusy = ref(false);
 const brainStatus = ref("");
+const availableUpdateVer = ref<string>("");
 
 const speech = ref("把电脑里的文件或文件夹直接拖到我身上喂我吧！");
 const bubbleVisible = ref(false);
@@ -319,6 +320,7 @@ async function handleEvolve() {
       showBubble(evMsg[out] || `进化完成！演化为【${res.newNode.speciesName}】！`, 5500);
     }
     if (res.notice) showToast(res.notice);
+    await bootLiveBrain();
     emitLiveBrainEvent("evolve", res);
     if (brainBundle.value?.manifest.autoEvolveOnMonsterEvolve && snapshot.value?.aiConfig.enabled) {
       void handleEvolveLiveBrain("");
@@ -333,7 +335,11 @@ async function handleEvolve() {
 async function handleDevolve(targetId: string) {
   try {
     snapshot.value = await window.bitmonApi.devolveToNode(targetId);
-    showBubble(`已回溯至【${snapshot.value.currentNode.speciesName}】，隐性基因已写入！`, 4200);
+    await bootLiveBrain();
+    if (activeTab.value.startsWith("live:") && !liveCustomTabs.value.some((t) => t.id === activeTab.value)) {
+      activeTab.value = "gene";
+    }
+    showBubble(`已切换至【${snapshot.value.currentNode.speciesName}】（已切换为该怪兽专属活体内核）！`, 4200);
   } catch (err: any) {
     showToast(err?.message || String(err));
   }
@@ -355,7 +361,9 @@ async function handleReskin(nodeId: string) {
 
 async function handleNewEgg() {
   snapshot.value = await window.bitmonApi.spawnNewEgg();
-  showBubble("一颗新的原始比特蛋已就位！", 3500);
+  await bootLiveBrain();
+  if (activeTab.value.startsWith("live:")) activeTab.value = "gene";
+  showBubble("一颗新的原始比特蛋已就位（拥有全新的独立活体内核）！", 3500);
 }
 
 async function handleSaveAi(cfg: AiConfig) {
@@ -442,6 +450,7 @@ onMounted(async () => {
   unsubBrainProgress = window.bitmonApi.onLiveBrainProgress((msg) => { brainStatus.value = msg; });
   await refresh();
   await bootLiveBrain();
+  window.bitmonApi.checkAppUpdate().then((u) => { if (u.hasUpdate) availableUpdateVer.value = u.latestVersion; }).catch(() => {});
   window.addEventListener("mousemove", onGlobalMouseMove);
   window.addEventListener("mouseup", onGlobalMouseUp);
   window.addEventListener("dragenter", onWinDragEnter);
@@ -567,6 +576,8 @@ onBeforeUnmount(() => {
         <span class="ver">桌面控制台</span>
       </div>
       <div class="win-btns">
+        <button v-if="availableUpdateVer" class="tbtn primary-pill" title="发现新版本，点击前往更新" @click="activeTab = 'ai'">⬆ 新版 v{{ availableUpdateVer }}</button>
+        <button class="tbtn" title="软件更新 / 彻底卸载" @click="activeTab = 'ai'">⚙</button>
         <button class="tbtn" :class="{ active: pinned }" title="置顶窗口" @click="togglePin">📌</button>
         <button class="tbtn primary-pill" @click="setMode('pet')">回到纯桌宠 ◀</button>
         <button class="tbtn" title="最小化" @click="minimizeWin">_</button>
@@ -600,7 +611,7 @@ onBeforeUnmount(() => {
           <button :class="{ on: activeTab === 'assist' }" @click="activeTab = 'assist'">🛠 助手</button>
           <button :class="{ on: activeTab === 'brain' }" @click="activeTab = 'brain'">🧬 活体(G{{ brainBundle?.manifest.currentGen ?? 0 }})</button>
           <button :class="{ on: activeTab === 'ai' }" @click="activeTab = 'ai'">
-            AI {{ snapshot.aiConfig.enabled ? "●" : "○" }}
+            设置/AI {{ snapshot.aiConfig.enabled ? "●" : "○" }}
           </button>
           <button
             v-for="lt in liveCustomTabs"
@@ -649,6 +660,8 @@ onBeforeUnmount(() => {
             :ai-enabled="snapshot.aiConfig.enabled"
             :busy="brainBusy"
             :status-msg="brainStatus"
+            :monster-name="snapshot.currentNode.speciesName"
+            :monster-stage="snapshot.currentNode.stage"
             @evolve-brain="handleEvolveLiveBrain"
             @cancel-brain="handleCancelLiveBrain"
             @repair-brain="handleRepairLiveBrain"

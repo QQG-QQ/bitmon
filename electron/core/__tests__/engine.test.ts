@@ -598,3 +598,85 @@ test("Tier-3 main-brain.mjs dynamically loads in Node, mutates live engine rules
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("LiveBrainManager isolates evolved capabilities per monster, inherits along lineage, and catches missing relative imports", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { LiveBrainManager, validateLiveBrainFiles } = await import("../liveBrain");
+
+  // Missing relative import must be rejected early
+  assert.throws(
+    () =>
+      validateLiveBrainFiles(
+        {
+          "main-brain.mjs": "export function mountMain(){ return () => {}; }",
+          "brain.mjs": 'import { draw } from "./visuals.mjs"; export function mount(ctx){ draw(); }',
+          "theme.css": "",
+        },
+        true
+      ),
+    /visuals\.mjs/
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitmon-isolation-test-"));
+  try {
+    const engine = new BitMonEngine(null, testDecoder);
+    const mgr = new LiveBrainManager(tmpDir, "mon_A");
+
+    // Evolve Monster A with a unique IPC and storage
+    mgr.commitGeneration(
+      "怪兽A专属进化",
+      "仅属于怪兽A的功能",
+      "A进化",
+      {
+        "main-brain.mjs": `export async function mountMain(host) { host.registerIpc("only-A", () => "A_POWER"); return () => {}; }`,
+        "brain.mjs": `export function mount(ctx) { ctx.setStageBadge("A_ONLY"); return () => {}; }`,
+        "theme.css": `/* A theme */`,
+      }
+    );
+    mgr.markHealthy(1);
+    mgr.setStorageKey("secret", "from-A");
+    const stA = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.ok(stA.ipcChannels.includes("only-A"));
+    assert.equal(await mgr.invokeCustomIpc("only-A", []), "A_POWER");
+
+    // Switch to unrelated Monster B -> MUST NOT inherit or share Monster A's capabilities!
+    mgr.setActiveMonster("mon_B");
+    const bBundle = mgr.getBundle();
+    assert.equal(bBundle.manifest.currentGen, 0);
+    assert.ok(!bBundle.files["brain.mjs"].includes("A_ONLY"));
+    assert.equal(mgr.getStorageAll().secret, undefined);
+    const stB = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.ok(!stB.ipcChannels.includes("only-A"));
+
+    // Evolve Monster A -> child Monster A2 -> inherits A's evolved capabilities while B remains isolated
+    mgr.inheritFromParent("mon_A", "mon_A2", "怪兽A");
+    mgr.setActiveMonster("mon_A2");
+    const a2Bundle = mgr.getBundle();
+    assert.ok(a2Bundle.files["brain.mjs"].includes("A_ONLY"));
+    assert.equal(mgr.getStorageAll().secret, "from-A");
+    const stA2 = await mgr.mountMainBrain(engine, {}, () => null);
+    assert.ok(stA2.ipcChannels.includes("only-A"));
+    assert.equal(await mgr.invokeCustomIpc("only-A", []), "A_POWER");
+    await mgr.unmountMainBrain();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("updater semver comparison and uninstall path safety guards work strictly", async () => {
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { compareSemver, isSafeBitmonUserDataDir } = await import("../updater");
+
+  assert.equal(compareSemver("0.4.2", "0.4.1"), 1);
+  assert.equal(compareSemver("v1.0.0", "0.9.9"), 1);
+  assert.equal(compareSemver("0.4.2", "0.4.2"), 0);
+  assert.equal(compareSemver("0.4.1", "0.4.2"), -1);
+
+  assert.equal(isSafeBitmonUserDataDir(path.join(os.homedir(), "AppData", "Roaming", "bitmon")), true);
+  assert.equal(isSafeBitmonUserDataDir(os.homedir()), false);
+  assert.equal(isSafeBitmonUserDataDir("/"), false);
+  assert.equal(isSafeBitmonUserDataDir(path.join(os.homedir(), "Documents")), false);
+});

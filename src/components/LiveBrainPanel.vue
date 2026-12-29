@@ -14,6 +14,8 @@ const props = defineProps<{
   aiEnabled: boolean;
   busy: boolean;
   statusMsg: string;
+  monsterName?: string;
+  monsterStage?: number;
 }>();
 
 const emit = defineEmits<{
@@ -77,7 +79,8 @@ function saveManualEdit() {
         <div>
           <div class="card-title">🧬 双端活体内核 (main-brain + brain) · 档位3 完全自主进化</div>
           <div class="sub-txt">
-            当前世代：<b>Gen-{{ bundle?.manifest.currentGen ?? 0 }}</b>
+            专属绑定：<b>S{{ monsterStage ?? 0 }} {{ monsterName || "当前怪兽" }}</b>（独立演进，切换其他怪兽互不共享）
+            · 世代 <b>Gen-{{ bundle?.manifest.currentGen ?? 0 }}</b>
             {{ currentGenInfo ? `· ${currentGenInfo.title}` : "" }}
           </div>
         </div>
