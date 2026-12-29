@@ -113,6 +113,16 @@ async function importMultiFileBrain(files: Record<string, string>): Promise<any>
   const urlMap = new Map<string, string>();
   const jsNames = Object.keys(files).filter((n) => /\.(mjs|js)$/.test(n) && n !== "brain.mjs" && n !== "main-brain.mjs");
 
+  const normalizeRel = (fromFile: string, spec: string): string => {
+    const baseParts = fromFile.includes("/") ? fromFile.split("/").slice(0, -1) : [];
+    for (const part of spec.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") baseParts.pop();
+      else baseParts.push(part);
+    }
+    return baseParts.join("/");
+  };
+
   const resolveModule = (name: string, stack = new Set<string>()): string => {
     if (urlMap.has(name)) return urlMap.get(name)!;
     if (stack.has(name)) {
@@ -120,14 +130,14 @@ async function importMultiFileBrain(files: Record<string, string>): Promise<any>
     }
     stack.add(name);
     let code = files[name] || "";
-    const dir = name.includes("/") ? name.slice(0, name.lastIndexOf("/") + 1) : "";
     code = code.replace(
-      /(from\s+|import\s*\(\s*)(["'])\.\/([^"']+\.(?:mjs|js))\2/g,
-      (_full, prefix, quote, rel) => {
-        const clean = rel.replace(/^\.\//, "");
-        const target = files[dir + clean] ? dir + clean : files[clean] ? clean : null;
+      /(from\s+|import\s*\(\s*)(["'])(\.\.?\/[^"']+\.(?:mjs|js))\2/g,
+      (_full, prefix, quote, spec) => {
+        const resolved = normalizeRel(name, spec);
+        const cleanRoot = spec.replace(/^(\.\.\/|\.\/)+/, "");
+        const target = files[resolved] ? resolved : files[cleanRoot] ? cleanRoot : null;
         if (!target) {
-          throw new Error(`模块 ${name} 引用了不存在的文件 ./${clean}`);
+          throw new Error(`模块 ${name} 引用了不存在的文件 ${spec}（解析为 ${resolved}）`);
         }
         const depUrl = resolveModule(target, new Set(stack));
         return `${prefix}${quote}${depUrl}${quote}`;

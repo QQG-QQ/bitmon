@@ -96,7 +96,7 @@ export function mount(ctx) {
 
 const SEED_THEME_CSS = `/* BitMon Gen-0 Live Theme */\n`;
 
-const SAFE_REL_FILE_RE = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*\.(mjs|js|css|json|html|txt)$/;
+const SAFE_REL_FILE_RE = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/;
 const RESTRICTED_PATTERNS = [/child_process/i, /process\.exit/i, /rmSync\s*\(/i, /unlinkSync\s*\(/i];
 const nativeDynamicImport = new Function("u", "return import(u)") as (u: string) => Promise<any>;
 
@@ -478,8 +478,8 @@ export class LiveBrainManager {
     const rec: LiveBrainGeneration = {
       gen: nextGen,
       id: `gen_${nextGen}`,
-      title: (title || `Gen-${nextGen} 自主进化`).slice(0, 64),
-      changelog: (changelog || "AI 自主改写了前后端双活体代码").slice(0, 480),
+      title: (title || `Gen-${nextGen} 自主进化`).slice(0, 120),
+      changelog: (changelog || "AI 自主改写了前后端双活体代码").slice(0, 2000),
       triggerSummary: (triggerSummary || "手动触发").slice(0, 140),
       files: Object.keys(sanitized),
       healthy: true,
@@ -625,19 +625,33 @@ export class LiveBrainManager {
 }
 
 function sanitizeScopeId(id: string): string {
-  const s = String(id || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  const s = String(id || "default").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 120);
   return s || "default";
 }
 
-export function validateLiveBrainFiles(files: Record<string, string>, unrestrictedMode = true): Record<string, string> {
+export function resolvePosixRel(fromFile: string, specifier: string): string {
+  const dir = fromFile.includes("/") ? fromFile.slice(0, fromFile.lastIndexOf("/")) : "";
+  const joined = dir ? `${dir}/${specifier}` : specifier;
+  return path.posix.normalize(joined).replace(/^\.\//, "");
+}
+
+export function validateLiveBrainFiles(
+  files: Record<string, string>,
+  unrestrictedMode = true,
+  fallbackExisting?: Record<string, string>
+): Record<string, string> {
   if (!files || typeof files !== "object") throw new Error("AI 返回的代码文件为空");
   const names = Object.keys(files);
   if (names.length === 0) throw new Error("活体代码至少需要包含 1 个文件");
   const out: Record<string, string> = {};
   for (const rawName of names) {
     const name = rawName.replace(/\\/g, "/").replace(/^\.\//, "");
-    if (!SAFE_REL_FILE_RE.test(name) || name.includes("..")) throw new Error(`不允许的活体相对路径: ${rawName}`);
-    const content = String(files[rawName] ?? "");
+    if (!name || name.startsWith("/") || name.split("/").some((seg) => seg === "" || seg === "." || seg === "..") || !SAFE_REL_FILE_RE.test(name)) {
+      throw new Error(`不允许的活体相对路径: ${rawName}`);
+    }
+    const val = files[rawName];
+    if (val === null || val === undefined) continue;
+    const content = String(val);
     if (!unrestrictedMode) {
       for (const pat of RESTRICTED_PATTERNS) {
         if (pat.test(content)) throw new Error(`受限模式安全拦截 (${pat.source}) in ${name}`);
@@ -645,25 +659,31 @@ export function validateLiveBrainFiles(files: Record<string, string>, unrestrict
     }
     out[name] = content;
   }
-  if (!out["main-brain.mjs"]) out["main-brain.mjs"] = SEED_MAIN_BRAIN_MJS;
-  if (!out["brain.mjs"]) out["brain.mjs"] = SEED_BRAIN_MJS;
-  if (out["theme.css"] === undefined) out["theme.css"] = SEED_THEME_CSS;
+  if (!out["main-brain.mjs"]) out["main-brain.mjs"] = fallbackExisting?.["main-brain.mjs"] || SEED_MAIN_BRAIN_MJS;
+  if (!out["brain.mjs"]) out["brain.mjs"] = fallbackExisting?.["brain.mjs"] || SEED_BRAIN_MJS;
+  if (out["theme.css"] === undefined) out["theme.css"] = fallbackExisting?.["theme.css"] ?? SEED_THEME_CSS;
+
   if (!/export\s+(async\s+)?function\s+mountMain\b|export\s+const\s+mountMain\b|export\s+default\b/.test(out["main-brain.mjs"])) {
     throw new Error("main-brain.mjs 必须导出 mountMain(host) 函数");
   }
   if (!/export\s+(async\s+)?function\s+mount\b|export\s+const\s+mount\b|export\s+default\b/.test(out["brain.mjs"])) {
     throw new Error("brain.mjs 必须导出 mount(ctx) 函数");
   }
-  // Verify every relative import (./foo.mjs) inside renderer JS files exists in files
-  const relImportRe = /(?:from\s+|import\s*\(\s*)["']\.\/([^"']+\.(?:mjs|js))["']/g;
-  for (const [fname, content] of Object.entries(out)) {
+
+  // Resolve ./ and ../ imports relative to each file's directory; auto-carry-over from previous gen if AI omitted unchanged sub-file
+  const relImportRe = /(?:from\s+|import\s*\(\s*)["'](\.\.?\/[^"']+\.(?:mjs|js))["']/g;
+  for (const [fname, content] of Object.entries({ ...out })) {
     if (!/\.(mjs|js)$/.test(fname) || fname === "main-brain.mjs") continue;
     let m: RegExpExecArray | null;
     relImportRe.lastIndex = 0;
     while ((m = relImportRe.exec(content)) !== null) {
-      const target = m[1].replace(/^\.\//, "");
-      if (!out[target]) {
-        throw new Error(`模块 ${fname} 引用了 ./${target}，但 files 中缺少该文件`);
+      const resolved = resolvePosixRel(fname, m[1]);
+      if (!out[resolved]) {
+        if (fallbackExisting && fallbackExisting[resolved]) {
+          out[resolved] = fallbackExisting[resolved];
+        } else {
+          throw new Error(`模块 ${fname} 引用了 ${m[1]}（解析为 ${resolved}），但 files 中缺少该文件`);
+        }
       }
     }
   }
@@ -692,7 +712,7 @@ You have FULL freedom across BOTH Electron Main Process (Node.js) AND Renderer U
    - \`ctx.registerRingAction\`, \`ctx.registerPetOverlay\`, \`ctx.registerStageWidget\`, \`ctx.setStageBadge\`, \`ctx.onEvent\`, \`ctx.getSnapshot\`, \`ctx.speak\`, \`ctx.toast\`, \`ctx.storage.get/set\`, \`ctx.callAiText\`, \`ctx.pickReadOnlyFile\`.
 
 3. \`theme.css\`: live CSS injected into document. Additional helper .mjs files allowed (e.g. \`modules/sim.mjs\`).
-Rules: valid ES2022 JS (no TS/JSX/npm imports), clean up timers/listeners/servers in cleanup callbacks, keep each file concise and well-structured (~40-150 lines per file so generation is fast and clean), preserve useful existing evolved features while boldly evolving new cross-process rules/UI/tools!
+Rules: valid ES2022 JS (no TS/JSX/npm imports), clean up timers/listeners/servers in cleanup callbacks, preserve useful existing evolved features while boldly evolving new cross-process rules/UI/tools!
 `;
 
 async function readOpenAiSseOrJson(
@@ -805,7 +825,11 @@ async function callUnifiedTextAi(
   }
 }
 
-function parseJsonStrict(raw: string, unrestrictedMode: boolean): LiveBrainEvolveOutput {
+function parseJsonStrict(
+  raw: string,
+  unrestrictedMode: boolean,
+  fallbackExisting?: Record<string, string>
+): LiveBrainEvolveOutput {
   const cleaned = raw.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
   const s = cleaned.indexOf("{");
   const e = cleaned.lastIndexOf("}");
@@ -817,7 +841,7 @@ function parseJsonStrict(raw: string, unrestrictedMode: boolean): LiveBrainEvolv
   return {
     title: String(obj.title || "双端自主进化世代"),
     changelog: String(obj.changelog || "AI 自主改写了前后端双活体内核"),
-    files: validateLiveBrainFiles(files, unrestrictedMode),
+    files: validateLiveBrainFiles(files, unrestrictedMode, fallbackExisting),
   };
 }
 
@@ -837,23 +861,41 @@ export async function evolveLiveBrainWithAi(
   const flavorTop = Object.entries(active.pendingFlavors || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k}×${v}`);
   const organs = (node.dataOrgans || []).map((o) => `${o.name}(${o.summary})`);
 
-  const systemPrompt = "You are BitMon's unrestricted dual-process self-evolving software intelligence. Directly rewrite BOTH Electron Node.js main process (main-brain.mjs) AND browser UI (brain.mjs + theme.css) based on fed data. Output STRICT JSON ONLY without markdown fences.";
+  const systemPrompt = "You are BitMon's unrestricted dual-process self-evolving software intelligence. Directly rewrite BOTH Electron Node.js main process (main-brain.mjs) AND browser UI (brain.mjs + theme.css + any sub-modules) based on fed data. Output STRICT JSON ONLY without markdown fences.";
   const userPrompt = [
     DUAL_LIVE_API_SPEC,
-    `Permission Mode: ${unrestrictedMode ? "TIER-3 UNRESTRICTED" : "SAFE MODE"}`,
+    `Permission Mode: ${unrestrictedMode ? "TIER-3 UNRESTRICTED (ZERO FEATURE RESTRICTIONS)" : "SAFE MODE"}`,
     `Current Gen: Gen-${currentGen} | Monster: S${node.stage} ${node.speciesName} (${dom})`,
     `Ecology: ${JSON.stringify(node.ecology)} | Organs: ${organs.join(", ") || "none"}`,
     `Diet: ${dietTop.join(", ") || "none"} | Flavors: ${flavorTop.join(", ") || "none"}`,
     userDirective?.trim()
       ? `User Guidance: ${userDirective.trim()}`
-      : "ZERO constraints — freely evolve BOTH main-brain.mjs (real engine hooks / OS tools / custom IPCs / windows) AND brain.mjs / theme.css!",
+      : "ZERO constraints — freely evolve BOTH main-brain.mjs (real engine hooks / OS tools / custom IPCs / windows) AND brain.mjs / theme.css / sub-modules!",
     `Current Files:\n${JSON.stringify(currentFiles)}`,
     `Return STRICT JSON: { "title": "中文名称", "changelog": "说明主进程与界面改了什么", "files": { "main-brain.mjs": "...", "brain.mjs": "...", "theme.css": "..." } }`,
   ].join("\n");
 
-  const raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, opts);
-  opts?.onProgress?.("📦 AI 代码输出完毕，正在校验并热加载至主进程与界面…");
-  return parseJsonStrict(raw, unrestrictedMode);
+  let raw = await callUnifiedTextAi(cfg, systemPrompt, userPrompt, opts);
+  let lastErr = "";
+
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    try {
+      opts?.onProgress?.("📦 AI 代码输出完毕，正在校验并热加载至主进程与界面…");
+      return parseJsonStrict(raw, unrestrictedMode, currentFiles);
+    } catch (err: any) {
+      lastErr = err?.message || String(err);
+      if (attempt >= 3 || opts?.signal?.aborted) break;
+      opts?.onProgress?.(`🔧 校验发现问题（${lastErr.slice(0, 80)}），AI 正在第 ${attempt + 1}/3 次自动自愈修复…`);
+      const fixPrompt = [
+        DUAL_LIVE_API_SPEC,
+        `Your previous JSON/code output failed validation with this exact error:\n${lastErr}`,
+        `Previous raw output (truncated if huge):\n${raw.slice(0, 24000)}`,
+        `Fix the issue completely (include any missing files, fix JSON syntax, ensure mountMain and mount exports exist) and return STRICT JSON ONLY.`,
+      ].join("\n\n");
+      raw = await callUnifiedTextAi(cfg, systemPrompt, fixPrompt, opts);
+    }
+  }
+  throw new Error(`经 3 轮 AI 自愈仍未通过校验：${lastErr}`);
 }
 
 export async function repairLiveBrainWithAi(

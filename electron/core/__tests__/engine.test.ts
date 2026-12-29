@@ -680,3 +680,36 @@ test("updater semver comparison and uninstall path safety guards work strictly",
   assert.equal(isSafeBitmonUserDataDir("/"), false);
   assert.equal(isSafeBitmonUserDataDir(path.join(os.homedir(), "Documents")), false);
 });
+
+test("LiveBrain supports nested ./ and ../ relative imports, arbitrary file extensions, and carry-over of unchanged modules", async () => {
+  const { validateLiveBrainFiles } = await import("../liveBrain");
+
+  const validNested = validateLiveBrainFiles(
+    {
+      "main-brain.mjs": "export function mountMain(){ return () => {}; }",
+      "brain.mjs": 'import { openVault } from "./modules/vault.mjs"; export function mount(ctx){ openVault(); }',
+      "shared.mjs": "export const VERSION = 42;",
+      "modules/vault.mjs": 'import { go } from "./voyage.mjs"; import { VERSION } from "../shared.mjs"; export function openVault(){ return go() + VERSION; }',
+      "modules/voyage.mjs": "export function go(){ return 1; }",
+      "modules/ui.panel.mjs": "export const ok = true;",
+      "assets/sigil.svg": "<svg></svg>",
+      "theme.css": "",
+    },
+    true
+  );
+  assert.ok(validNested["modules/voyage.mjs"]);
+  assert.ok(validNested["assets/sigil.svg"]);
+
+  // Auto carry-over unchanged sub-file from previous generation if AI omitted it
+  const carried = validateLiveBrainFiles(
+    {
+      "main-brain.mjs": "export function mountMain(){ return () => {}; }",
+      "brain.mjs": 'import { openVault } from "./modules/vault.mjs"; export function mount(ctx){ openVault(); }',
+      "modules/vault.mjs": 'import { go } from "./voyage.mjs"; export function openVault(){ return go(); }',
+      "theme.css": "",
+    },
+    true,
+    validNested
+  );
+  assert.ok(carried["modules/voyage.mjs"]);
+});
