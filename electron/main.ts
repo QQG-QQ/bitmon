@@ -297,6 +297,7 @@ app.whenReady().then(async () => {
   ipcMain.handle("bitmon:brain-mark-healthy", (_ev, gen: number) => liveBrain.markHealthy(gen));
   ipcMain.handle("bitmon:brain-set-auto", (_ev, enabled: boolean) => liveBrain.setAutoEvolve(enabled));
   ipcMain.handle("bitmon:brain-set-unrestricted", (_ev, enabled: boolean) => liveBrain.setUnrestrictedMode(enabled));
+  ipcMain.handle("bitmon:brain-set-style", (_ev, style: "incremental" | "radical") => liveBrain.setEvolutionStyle(style));
   ipcMain.handle("bitmon:brain-invoke-main", (_ev, channel: string, args: any[]) =>
     liveBrain.invokeCustomIpc(channel, args)
   );
@@ -331,6 +332,7 @@ app.whenReady().then(async () => {
         cur.files,
         cur.manifest.currentGen,
         cur.manifest.unrestrictedMode,
+        cur.manifest.evolutionStyle || "incremental",
         userDirective,
         { signal: brainAbortController.signal, onProgress: sendProgress }
       );

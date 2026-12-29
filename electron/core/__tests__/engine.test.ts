@@ -713,3 +713,29 @@ test("LiveBrain supports nested ./ and ../ relative imports, arbitrary file exte
   );
   assert.ok(carried["modules/voyage.mjs"]);
 });
+
+test("LiveBrainManager persists evolutionStyle (incremental/radical) and inherits it along monster lineage", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { LiveBrainManager } = await import("../liveBrain");
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bitmon-style-test-"));
+  try {
+    const mgr = new LiveBrainManager(tmpDir, "mon_S1");
+    assert.equal(mgr.getBundle().manifest.evolutionStyle, "incremental");
+    mgr.setEvolutionStyle("radical");
+    assert.equal(mgr.getBundle().manifest.evolutionStyle, "radical");
+
+    // Inherit to child S2 -> retains radical style
+    mgr.inheritFromParent("mon_S1", "mon_S2", "S1");
+    mgr.setActiveMonster("mon_S2");
+    assert.equal(mgr.getBundle().manifest.evolutionStyle, "radical");
+
+    // Unrelated monster S_other stays default incremental
+    mgr.setActiveMonster("mon_other");
+    assert.equal(mgr.getBundle().manifest.evolutionStyle, "incremental");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

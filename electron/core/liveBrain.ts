@@ -21,6 +21,7 @@ export interface LiveBrainManifest {
   bootingGen: number | null;
   autoEvolveOnMonsterEvolve: boolean;
   unrestrictedMode: boolean;
+  evolutionStyle?: "incremental" | "radical";
   generations: LiveBrainGeneration[];
 }
 
@@ -187,6 +188,7 @@ export class LiveBrainManager {
       bootingGen: null,
       autoEvolveOnMonsterEvolve: false,
       unrestrictedMode: true,
+      evolutionStyle: "incremental",
       generations: [
         {
           gen: 0,
@@ -243,6 +245,7 @@ export class LiveBrainManager {
     try {
       const parsed = JSON.parse(fs.readFileSync(mPath, "utf8")) as LiveBrainManifest;
       if (typeof parsed.unrestrictedMode !== "boolean") parsed.unrestrictedMode = true;
+      if (parsed.evolutionStyle !== "incremental" && parsed.evolutionStyle !== "radical") parsed.evolutionStyle = "incremental";
       if (!Array.isArray(parsed.generations) || parsed.generations.length === 0) {
         parsed.generations = this.makeDefaultManifest().generations;
       }
@@ -300,6 +303,7 @@ export class LiveBrainManager {
         bootingGen: null,
         autoEvolveOnMonsterEvolve: pSc.manifest.autoEvolveOnMonsterEvolve,
         unrestrictedMode: pSc.manifest.unrestrictedMode,
+        evolutionStyle: pSc.manifest.evolutionStyle || "incremental",
         generations: [
           {
             gen: 0,
@@ -347,6 +351,7 @@ export class LiveBrainManager {
       bootingGen: null,
       autoEvolveOnMonsterEvolve: parentManifest?.autoEvolveOnMonsterEvolve ?? false,
       unrestrictedMode: parentManifest?.unrestrictedMode ?? true,
+      evolutionStyle: parentManifest?.evolutionStyle ?? "incremental",
       generations: [
         {
           gen: 0,
@@ -460,6 +465,12 @@ export class LiveBrainManager {
 
   setUnrestrictedMode(enabled: boolean): LiveBrainManifest {
     this.manifest.unrestrictedMode = Boolean(enabled);
+    this.saveManifest(this.manifest);
+    return this.manifest;
+  }
+
+  setEvolutionStyle(style: "incremental" | "radical"): LiveBrainManifest {
+    this.manifest.evolutionStyle = style === "radical" ? "radical" : "incremental";
     this.saveManifest(this.manifest);
     return this.manifest;
   }
@@ -851,6 +862,7 @@ export async function evolveLiveBrainWithAi(
   currentFiles: Record<string, string>,
   currentGen: number,
   unrestrictedMode: boolean,
+  evolutionStyle: "incremental" | "radical" = "incremental",
   userDirective?: string,
   opts?: { signal?: AbortSignal; onProgress?: (msg: string) => void }
 ): Promise<LiveBrainEvolveOutput> {
@@ -865,6 +877,9 @@ export async function evolveLiveBrainWithAi(
   const userPrompt = [
     DUAL_LIVE_API_SPEC,
     `Permission Mode: ${unrestrictedMode ? "TIER-3 UNRESTRICTED (ZERO FEATURE RESTRICTIONS)" : "SAFE MODE"}`,
+    evolutionStyle === "radical"
+      ? "EVOLUTION STYLE: RADICAL ARCHITECTURAL MUTATION! DO NOT stay confined to adding a passive tab — boldly call `ctx.takeoverRoot(render)` to radically reinvent the ENTIRE application UI layout, navigation paradigm, visual identity, and interactive workflow based on the monster's fed data (while keeping core pet/evolution/battle playable via `ctx.actions` + `ctx.getSnapshot()` + `ctx.invokeMain()`), AND mutate core game/system behavior in `main-brain.mjs`!"
+      : "EVOLUTION STYLE: INCREMENTAL — keep the existing console structure clean while evolving new tabs, overlays, themes, IPCs, and engine hooks.", 
     `Current Gen: Gen-${currentGen} | Monster: S${node.stage} ${node.speciesName} (${dom})`,
     `Ecology: ${JSON.stringify(node.ecology)} | Organs: ${organs.join(", ") || "none"}`,
     `Diet: ${dietTop.join(", ") || "none"} | Flavors: ${flavorTop.join(", ") || "none"}`,

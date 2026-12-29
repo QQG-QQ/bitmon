@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld("bitmonApi", {
   markLiveBrainHealthy: (gen: number) => ipcRenderer.invoke("bitmon:brain-mark-healthy", gen),
   setLiveBrainAutoEvolve: (enabled: boolean) => ipcRenderer.invoke("bitmon:brain-set-auto", enabled),
   setLiveBrainUnrestricted: (enabled: boolean) => ipcRenderer.invoke("bitmon:brain-set-unrestricted", enabled),
+  setLiveBrainStyle: (style: "incremental" | "radical") => ipcRenderer.invoke("bitmon:brain-set-style", style),
   liveBrainInvokeMain: (channel: string, args: unknown[]) => ipcRenderer.invoke("bitmon:brain-invoke-main", channel, args),
   rollbackLiveBrain: (targetGen: number) => ipcRenderer.invoke("bitmon:brain-rollback", targetGen),
   saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) =>

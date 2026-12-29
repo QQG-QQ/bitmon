@@ -19,6 +19,15 @@ export interface LiveBrainCtx {
   invokeMain: (channel: string, ...args: any[]) => Promise<any>;
   registerTab: (tab: LiveTabDef) => void;
   takeoverRoot: (render: LiveRenderer | null) => void;
+  actions: {
+    evolve: () => Promise<void>;
+    switchMonster: (nodeId: string) => Promise<void>;
+    spawnNewEgg: () => Promise<void>;
+    runBattle: (leftId: string, rightId: string) => Promise<any>;
+    setWindowMode: (mode: "pet" | "ring" | "panel") => Promise<void>;
+    exitTakeover: () => void;
+    openBrainPanel: () => void;
+  };
   registerRingAction: (act: LiveRingAction) => void;
   registerPetOverlay: (render: LiveRenderer) => void;
   registerStageWidget: (render: LiveRenderer) => void;
@@ -39,6 +48,11 @@ export interface HostBindings {
   getSnapshot: () => GameSnapshot | null;
   speak: (msg: string, ms?: number) => void;
   toast: (msg: string) => void;
+  evolve: () => Promise<void>;
+  switchMonster: (nodeId: string) => Promise<void>;
+  spawnNewEgg: () => Promise<void>;
+  setWindowMode: (mode: "pet" | "ring" | "panel") => Promise<void>;
+  openBrainPanel: () => void;
 }
 
 export const liveCustomTabs = ref<LiveTabDef[]>([]);
@@ -186,6 +200,15 @@ async function tryMountOnce(bundle: LiveBrainBundle, host: HostBindings): Promis
     },
     takeoverRoot(render) {
       liveRootTakeover.value = typeof render === "function" ? render : null;
+    },
+    actions: {
+      evolve: () => host.evolve(),
+      switchMonster: (nodeId: string) => host.switchMonster(nodeId),
+      spawnNewEgg: () => host.spawnNewEgg(),
+      runBattle: (leftId: string, rightId: string) => window.bitmonApi.runArenaBattle(leftId, rightId),
+      setWindowMode: (mode: "pet" | "ring" | "panel") => host.setWindowMode(mode),
+      exitTakeover: () => { liveRootTakeover.value = null; },
+      openBrainPanel: () => { liveRootTakeover.value = null; host.openBrainPanel(); },
     },
     registerRingAction(act) {
       if (!act || !act.id || typeof act.onClick !== "function") return;

@@ -106,6 +106,11 @@ const liveHostBindings = {
   getSnapshot: () => snapshot.value,
   speak: (msg: string, ms = 3600) => showBubble(msg, ms),
   toast: (msg: string) => showToast(msg),
+  evolve: () => handleEvolve(),
+  switchMonster: (nodeId: string) => handleDevolve(nodeId),
+  spawnNewEgg: () => handleNewEgg(),
+  setWindowMode: (m: WindowMode) => setMode(m),
+  openBrainPanel: () => { activeTab.value = "brain"; },
 };
 
 const activeLiveTab = computed(() =>
@@ -206,6 +211,13 @@ async function handleRollbackLiveBrain(targetGen: number) {
 
 async function handleToggleBrainAuto(enabled: boolean) {
   const m = await window.bitmonApi.setLiveBrainAutoEvolve(enabled);
+  if (brainBundle.value) {
+    brainBundle.value = { ...brainBundle.value, manifest: m };
+  }
+}
+
+async function handleChangeBrainStyle(style: "incremental" | "radical") {
+  const m = await window.bitmonApi.setLiveBrainStyle(style);
   if (brainBundle.value) {
     brainBundle.value = { ...brainBundle.value, manifest: m };
   }
@@ -668,6 +680,7 @@ onBeforeUnmount(() => {
             @rollback-brain="handleRollbackLiveBrain"
             @toggle-auto="handleToggleBrainAuto"
             @toggle-unrestricted="handleToggleBrainUnrestricted"
+            @change-style="handleChangeBrainStyle"
             @save-manual="handleSaveBrainManual"
           />
           <LiveMountHost

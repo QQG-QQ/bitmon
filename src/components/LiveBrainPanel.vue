@@ -25,6 +25,7 @@ const emit = defineEmits<{
   (e: "rollback-brain", gen: number): void;
   (e: "toggle-auto", enabled: boolean): void;
   (e: "toggle-unrestricted", enabled: boolean): void;
+  (e: "change-style", style: "incremental" | "radical"): void;
   (e: "save-manual", files: Record<string, string>): void;
 }>();
 
@@ -93,6 +94,26 @@ function saveManualEdit() {
           <span>页面 {{ liveCustomTabs.length }}</span>
           <span>挂件 {{ livePetOverlays.length + liveStageWidgets.length + liveRingActions.length }}</span>
         </div>
+      </div>
+
+      <div class="style-row">
+        <span class="style-label">进化风格：</span>
+        <button
+          class="style-pill"
+          :class="{ on: (bundle?.manifest.evolutionStyle || 'incremental') === 'incremental' }"
+          :disabled="busy"
+          @click="emit('change-style', 'incremental')"
+        >
+          🌱 稳健增量（保留原框架+加功能）
+        </button>
+        <button
+          class="style-pill radical"
+          :class="{ on: bundle?.manifest.evolutionStyle === 'radical' }"
+          :disabled="busy"
+          @click="emit('change-style', 'radical')"
+        >
+          🔥 激进重构（允许 AI 接管并彻底重写整套界面框架）
+        </button>
       </div>
 
       <div class="toggle-col">
@@ -225,6 +246,11 @@ function saveManualEdit() {
 .stats-pills { display: flex; gap: 4px; flex-wrap: wrap; }
 .stats-pills span { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #101929; border: 1px solid #2b3c57; color: #93c5fd; }
 .stats-pills span.ok { border-color: #4ade80; color: #86efac; }
+.style-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.style-label { font-size: 10px; color: #94a3b8; }
+.style-pill { background: #0d1422; color: #94a3b8; border: 1px solid #2b3c57; border-radius: 4px; padding: 3px 8px; font-size: 10px; cursor: pointer; font-family: inherit; }
+.style-pill.on { background: #14332a; color: #86efac; border-color: #4ade80; font-weight: 700; }
+.style-pill.radical.on { background: #4a1d14; color: #fdba74; border-color: #f97316; font-weight: 700; }
 .toggle-col { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; }
 .auto-toggle { display: flex; align-items: center; gap: 6px; font-size: 10px; color: #a7f3d0; cursor: pointer; }
 .auto-toggle.unrestricted { color: #fde68a; }

@@ -336,6 +336,7 @@ export interface LiveBrainManifest {
   bootingGen: number | null;
   autoEvolveOnMonsterEvolve: boolean;
   unrestrictedMode: boolean;
+  evolutionStyle?: "incremental" | "radical";
   generations: LiveBrainGeneration[];
 }
 
@@ -419,6 +420,7 @@ export interface BitMonBridge {
   markLiveBrainHealthy: (gen: number) => Promise<LiveBrainManifest>;
   setLiveBrainAutoEvolve: (enabled: boolean) => Promise<LiveBrainManifest>;
   setLiveBrainUnrestricted: (enabled: boolean) => Promise<LiveBrainManifest>;
+  setLiveBrainStyle: (style: "incremental" | "radical") => Promise<LiveBrainManifest>;
   liveBrainInvokeMain: (channel: string, args: unknown[]) => Promise<any>;
   rollbackLiveBrain: (targetGen: number) => Promise<LiveBrainBundle>;
   saveLiveBrainManual: (title: string, changelog: string, files: Record<string, string>) => Promise<LiveBrainBundle>;
